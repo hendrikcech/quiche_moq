@@ -22,6 +22,7 @@ pub struct TrackInfo {
 
 pub struct Sample {
     pub decode_time: u64,
+    pub duration: u32,
     pub is_sync: bool,
     pub data: Vec<u8>,
 }
@@ -292,6 +293,7 @@ impl FMp4Demuxer {
                 if end > data.len() { break; }
                 self.pending_samples.push_back(Sample {
                     decode_time,
+                    duration: s.duration,
                     is_sync: s.is_sync,
                     data: data[pos..end].to_vec(),
                 });
@@ -342,4 +344,16 @@ fn u32be(data: &[u8], off: usize) -> u32 {
 fn u64be(data: &[u8], off: usize) -> u64 {
     if off + 8 > data.len() { return 0; }
     u64::from_be_bytes(data[off..off + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    #[test]
+    fn sample_retains_source_duration() {
+        let mut demux = super::FMp4Demuxer::new();
+        demux.push(&crate::fmp4_write::moov(&[(90_000, b"avc1")]));
+        demux.push(&crate::fmp4_write::fragment(1, 1, 1234, 3000, true, b"frame"));
+        let sample = demux.next_sample().unwrap();
+        assert_eq!((sample.decode_time, sample.duration), (1234, 3000));
+    }
 }

@@ -3,6 +3,7 @@
 use super::*;
 
 pub fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    crate::metrics::enabled();
     if args.backend == crate::args::Backend::Noq {
         return noq::run(args);
     }
@@ -92,7 +93,9 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
         let file = open_output(path);
         let fd = file.as_raw_fd();
         if is_pollable(&file, Interest::WRITABLE) { file_output_fds.push(fd); }
-        track.file_outputs.push(FileOutputState::new(file, oa.output_kind.clone()));
+        let mut output = FileOutputState::new(file, oa.output_kind.clone());
+        output.set_track(oa.track.to_string());
+        track.file_outputs.push(output);
     }
     ArgSetup {
         local_tracks, local_namespaces, active_pub_tracks, file_inputs, file_input_fds, file_output_fds,

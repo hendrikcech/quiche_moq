@@ -162,7 +162,7 @@ impl LocalTrack {
         }
     }
 
-    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, embed_publish_time: bool) {
+    pub(crate) fn push_sample(&mut self, payload: &[u8], is_sync: bool, decode_time_us: u64, embed_publish_time: bool) -> (Location, bool) {
         let new_group = if self.group_interval_us > 0 {
             decode_time_us >= self.group_start_time_us + self.group_interval_us
         } else {
@@ -201,9 +201,10 @@ impl LocalTrack {
         let loc = Location { group: self.group_id, object: self.object_id };
         if !self.push_object(loc, false, properties, payload) {
             warn!("cache full, dropping object at {:?}", loc);
-            return;
+            return (loc, false);
         }
         self.object_id += 1;
+        (loc, true)
     }
 
     pub(crate) fn push_line(&mut self, payload: &[u8], embed_timestamp: bool) {
@@ -607,10 +608,18 @@ impl FileInputState {
                     local.timescale = ti.timescale;
                     local.codec_config = Some(cfg.clone());
                 }
+                let source_timescale = demuxer.track.as_ref().map(|t| t.timescale).unwrap_or(local.timescale);
                 let timescale = local.timescale.max(1) as u64;
                 while let Some(s) = demuxer.next_sample() {
                     let us = (s.decode_time * 1_000_000) / timescale;
-                    local.push_sample(&s.data, s.is_sync, us, embed_timestamps);
+                    let (loc, accepted) = local.push_sample(&s.data, s.is_sync, us, embed_timestamps);
+                    crate::metrics::emit(|| serde_json::json!({
+                        "event": "ingest", "track": self.track.to_string(),
+                        "group_id": loc.group, "object_id": loc.object,
+                        "source_dts_ticks": s.decode_time, "source_duration_ticks": s.duration,
+                        "source_timescale": source_timescale, "payload_bytes": s.data.len(),
+                        "keyframe": s.is_sync, "accepted": accepted
+                    }));
                 }
             }
             FileInputKind::LineDelimited { delimiter, line_buf } => {
@@ -629,6 +638,15 @@ impl FileInputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_sample_reports_attempted_location() {
+        let mut track = LocalTrack::new(4, 2, 2, None);
+        let (loc, accepted) = track.push_sample(b"too large", true, 0, false);
+        assert!(!accepted);
+        assert_eq!(loc, Location { group: 0, object: 0 });
+        assert_eq!(track.object_id, 0);
+    }
 
     fn props(track: &LocalTrack, group: u64, object: u64) -> Vec<LocProperty> {
         let obj = track.cache.find(Location { group, object }).unwrap();

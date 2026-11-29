@@ -32,6 +32,8 @@ pub(crate) struct ConnAppData {
     pub(crate) warned_moq_stuck: bool,
     /// One-shot latch for the `moq_cli:connection_ids` qlog record.
     pub(crate) logged_conn_ids: bool,
+    pub(crate) metric_local_cid: Option<String>,
+    pub(crate) metric_aliases: HashSet<(String, u64, &'static str)>,
     /// `--reconnect`: upstream URL to re-dial once this connection closes.
     pub(crate) reconnect_url: Option<String>,
 }
@@ -45,6 +47,8 @@ impl ConnAppData {
             first_seen: None,
             warned_moq_stuck: false,
             logged_conn_ids: false,
+            metric_local_cid: None,
+            metric_aliases: HashSet::new(),
             reconnect_url: None,
         }
     }

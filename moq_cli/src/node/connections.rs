@@ -183,6 +183,7 @@ pub(super) fn tick_connections(r: &mut Runner) {
             conn.app_data.logged_conn_ids = true;
             let scid = format!("{:?}", conn.conn.source_id());
             let peer_scid = format!("{:?}", conn.conn.destination_id());
+            conn.app_data.metric_local_cid = Some(scid.clone());
             if let Some(qlog) = conn.conn.qlog_streamer() {
                 qlog.add_event_now(qlog::events::JsonEvent {
                     time: 0.0,
@@ -190,6 +191,22 @@ pub(super) fn tick_connections(r: &mut Runner) {
                     name: "moq_cli:connection_ids".into(),
                     data: serde_json::json!({ "scid": scid, "peer_scid": peer_scid }),
                 }).ok();
+            }
+        }
+        if let Some(local_cid) = conn.app_data.metric_local_cid.as_ref().filter(|_| crate::metrics::enabled()) {
+            for (nt, track) in &ad.local_tracks {
+                let tx = track.aliases.iter().filter(|a| a.conn_id == cid).map(|a| (a.alias.0, "tx"));
+                let rx = track.subscriptions.iter().filter(|s| s.client_id == cid)
+                    .filter_map(|s| s.track_alias.map(|a| (a.0, "rx")));
+                for (alias, direction) in tx.chain(rx) {
+                    let track = nt.to_string();
+                    if conn.app_data.metric_aliases.insert((track.clone(), alias, direction)) {
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "track_alias", "track": track, "local_cid": local_cid,
+                            "track_alias": alias, "direction": direction
+                        }));
+                    }
+                }
             }
         }
         conn.app_data.moq_helper.on_post_handle_recvs(&mut conn.conn);

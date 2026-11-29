@@ -54,6 +54,11 @@ impl OutputKind {
 pub struct FileOutputState {
     file: File,
     kind: OutputKind,
+    track: String,
+    metrics: bool,
+    written_bytes: u64,
+    staged: Option<serde_json::Value>,
+    starved: bool,
     /// Cursor: location of the last object successfully written to `file`.
     last_written: Option<Location>,
     /// Encoded bytes of the object currently being written to `file` — a
@@ -69,21 +74,35 @@ pub struct FileOutputState {
 
 impl FileOutputState {
     pub fn new(file: File, kind: OutputKind) -> Self {
-        Self { file, kind, last_written: None, buf: Vec::new(), buf_offset: 0 }
+        Self { file, kind, track: String::new(), metrics: crate::metrics::enabled(), written_bytes: 0, staged: None, starved: false, last_written: None, buf: Vec::new(), buf_offset: 0 }
     }
+
+    pub(crate) fn set_track(&mut self, track: String) { self.track = track; }
 
     /// Pull the next object(s) from `cache`, encode, and write non-blocking.
     /// Stops when the fd blocks (remainder stays in `buf`) or the cache is
     /// exhausted.  Call on every WRITABLE event and after every cache push.
     pub fn drain(&mut self, cache: &PackedObjectCache) {
-        drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
+        self.drain_pending();
         if !self.buf.is_empty() { return; }
 
         loop {
             let (obj, state) = match cache.next_after(self.last_written) {
                 Some(o) if o.state() != ObjectState::Progressing => { let s = o.state(); (o, s) }
-                _ => break,
+                _ => {
+                    if self.metrics && !self.starved {
+                        self.starved = true;
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "buffer", "track": self.track, "stage": "moq_output",
+                            "reason": "no_ready_object",
+                            "ready_count": cache.objects_after(self.last_written).filter(|o| o.state() == ObjectState::Completed).count(),
+                            "pacing_backlog_objects": null, "pacing_factor": null
+                        }));
+                    }
+                    break;
+                },
             };
+            self.starved = false;
             let loc = obj.location();
             // A canceled object (source stream reset/dropped mid-transfer,
             // e.g. expired past max_cache_duration) never actually received
@@ -95,7 +114,7 @@ impl FileOutputState {
             }
             self.last_written = Some(loc);
 
-            drain_pending(&self.file, &mut self.buf, &mut self.buf_offset);
+            self.drain_pending();
             if !self.buf.is_empty() { return; }
         }
     }
@@ -155,20 +174,113 @@ impl FileOutputState {
                     let is_sync = props.video_frame_marking()
                         .map(|m| m.is_independent())
                         .unwrap_or_else(|| props.codec_config().is_some());
-                    self.buf.extend_from_slice(&fmp4_write::fragment(*seq, 1, tfdt, duration, is_sync, payload));
+                    let fragment = fmp4_write::fragment(*seq, 1, tfdt, duration, is_sync, payload);
+                    if self.metrics {
+                        let payload_byte_offset = self.written_bytes + self.buf.len() as u64 + (fragment.len() - payload.len()) as u64;
+                        let record = serde_json::json!({
+                            "event": "output_staged", "track": self.track,
+                            "group_id": loc.group, "object_id": loc.object, "fragment_seq": *seq,
+                            "payload_byte_offset": payload_byte_offset, "output_dts": tfdt,
+                            "output_timescale": *timescale, "declared_duration_ticks": duration
+                        });
+                        crate::metrics::emit(|| record.clone());
+                        self.staged = Some(record);
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "buffer", "track": self.track, "stage": "moq_output",
+                            "reason": "fragment_staged", "ready_count": backlog + 1,
+                            "pacing_backlog_objects": backlog,
+                            "pacing_factor": moq_pacing::PacingThresholds::FRAGMENT_BACKLOG.speed_for(backlog as f32)
+                        }));
+                    }
+                    self.buf.extend_from_slice(&fragment);
                 }
             }
         }
     }
+    fn drain_pending(&mut self) {
+        while self.buf_offset < self.buf.len() {
+            match (&self.file).write(&self.buf[self.buf_offset..]) {
+                Ok(n) if n > 0 => { self.buf_offset += n; if self.metrics { self.written_bytes += n as u64; } }
+                _ => return,
+            }
+        }
+        if let Some(mut record) = self.staged.take() {
+            record["event"] = "fifo_written".into();
+            crate::metrics::emit(|| record);
+        }
+        self.buf.clear();
+        self.buf_offset = 0;
+    }
 }
 
-fn drain_pending(mut file: &File, buf: &mut Vec<u8>, buf_offset: &mut usize) {
-    while *buf_offset < buf.len() {
-        match file.write(&buf[*buf_offset..]) {
-            Ok(n) if n > 0 => *buf_offset += n,
-            _ => return,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_track::LocalTrack;
+
+    #[test]
+    fn staged_payload_offset_includes_init_and_prior_fragments() {
+        let file = tempfile::tempfile().unwrap();
+        let reader = file.try_clone().unwrap();
+        let mut output = FileOutputState::new(file, OutputKind::fmp4());
+        output.metrics = true;
+        output.set_track("tos--video".into());
+        let mut track = LocalTrack::new(8, 1024, 64, None);
+        track.codec_config = Some(b"avc1".to_vec());
+        let (first, _) = track.push_sample(b"first", true, 0, false);
+        output.stage_object(track.cache.find(first).unwrap(), &track.cache);
+        let first_offset = output.staged.as_ref().unwrap()["payload_byte_offset"].as_u64().unwrap() as usize;
+        output.drain_pending();
+        let (second, _) = track.push_sample(b"second", false, 33_333, false);
+        output.stage_object(track.cache.find(second).unwrap(), &track.cache);
+        let second_offset = output.staged.as_ref().unwrap()["payload_byte_offset"].as_u64().unwrap() as usize;
+        output.drain_pending();
+        use std::io::{Read, Seek, SeekFrom};
+        let mut reader = reader;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert!(first_offset > 8);
+        assert_eq!(&bytes[first_offset..first_offset + 5], b"first");
+        assert_eq!(&bytes[second_offset..second_offset + 6], b"second");
     }
-    buf.clear();
-    *buf_offset = 0;
+
+    #[test]
+    fn disabled_metrics_do_not_stage_records_or_count_bytes() {
+        let mut output = FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4());
+        output.metrics = false;
+        let mut track = LocalTrack::new(8, 1024, 64, None);
+        track.codec_config = Some(b"avc1".to_vec());
+        let (loc, _) = track.push_sample(b"frame", true, 0, false);
+        output.stage_object(track.cache.find(loc).unwrap(), &track.cache);
+        assert!(output.staged.is_none());
+        output.drain_pending();
+        assert_eq!(output.written_bytes, 0);
+    }
+
+    #[test]
+    fn starvation_counts_ready_objects_behind_blocked_head() {
+        if std::env::var_os("MOQ_METRICS_TEST_CHILD").is_some() {
+            use moq_object_cache::{fold, NewObject};
+            let mut cache = PackedObjectCache::new(4, 1024, 64);
+            let blocked = Location { group: 0, object: 0 };
+            let ready = Location { group: 1, object: 0 };
+            cache.begin(NewObject::new(blocked, 1)).unwrap();
+            cache.begin(NewObject::new(ready, 1)).unwrap();
+            fold(&mut cache, ready, 1, b"x");
+            FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4()).drain(&cache);
+            return;
+        }
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "file_output::tests::starvation_counts_ready_objects_behind_blocked_head"])
+            .env("MOQ_METRICS_TEST_CHILD", "1")
+            .env("MOQ_METRICS", trace.path())
+            .status().unwrap();
+        assert!(status.success());
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(trace.path()).unwrap()).unwrap();
+        assert_eq!(record["ready_count"], 1);
+        assert!(record["pacing_factor"].is_null());
+        assert!(record["pacing_backlog_objects"].is_null());
+    }
 }

@@ -9,6 +9,7 @@ pub mod local_track;
 pub mod node;
 pub mod race;
 pub mod cache_to_moq;
+mod metrics;
 
 #[cfg(test)]
 mod integration_test;

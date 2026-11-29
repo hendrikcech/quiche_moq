@@ -36,6 +36,10 @@ pub(super) fn drive_track_subscriptions(nt: &NamespaceTrackname, track: &mut Loc
                 Ok(subscription) => {
                     sub.request_id = Some(subscription.request_id());
                     handles.subscriptions.insert(subscription.request_id(), subscription);
+                    crate::metrics::emit(|| serde_json::json!({
+                        "event": "subscription", "track": nt.to_string(),
+                        "state": "requested", "request_id": sub.request_id.unwrap().0
+                    }));
                     info!("conn {} subscribe {nt}", sub.client_id);
                 }
                 Err(quiche_moq::Error::SessionClosed) => {
@@ -52,7 +56,13 @@ pub(super) fn drive_track_subscriptions(nt: &NamespaceTrackname, track: &mut Loc
                 match responses.take_subscribe(rid) {
                     Some(Ok((alias, ok_msg))) => {
                         sub.track_alias = Some(alias);
-                        sub.start = Some(FilterRange::resolve(sub.options.filter, ok_msg.largest_location()).start.unwrap_or(Location { group: 0, object: 0 }));
+                        let start = FilterRange::resolve(sub.options.filter, ok_msg.largest_location()).start.unwrap_or(Location { group: 0, object: 0 });
+                        sub.start = Some(start);
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "subscription", "track": nt.to_string(),
+                            "state": "accepted", "request_id": rid.0, "track_alias": alias.0,
+                            "start_group_id": start.group, "start_object_id": start.object
+                        }));
                         if max_cache_duration.is_none() { *max_cache_duration = ok_msg.max_cache_duration(); }
                         info!("conn {} accepted subscribe {nt}", sub.client_id);
                     }
@@ -83,6 +93,10 @@ pub(super) fn drive_track_subscriptions(nt: &NamespaceTrackname, track: &mut Loc
     }
     for &i in ended.iter().rev() {
         let sub = subscriptions.remove(i);
+        crate::metrics::emit(|| serde_json::json!({
+            "event": "subscription", "track": nt.to_string(), "state": "ended",
+            "request_id": sub.request_id.map(|id| id.0)
+        }));
         unsubscribe_upstream(conns, sub.client_id, sub.request_id);
     }
     for loc in abandoned {
@@ -170,6 +184,7 @@ pub(super) fn read_headers(
         match session.recv_new_obj_hdr(alias, t) {
             Ok(moq_core::RecvObjHdr::Header { location, subgroup_id, publisher_priority, end_of_group, header }) => {
                 let object = NewObject { location, subgroup_id, publisher_priority, end_of_subgroup: false, properties: header.properties().clone(), payload_len: header.payload_len() };
+                let was_complete = !crate::metrics::enabled() || into.cache.find(location).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed);
                 match begin_or_join(into.cache, object) {
                     Ok(evicted) => {
                         // An evicted object still arriving on another
@@ -185,6 +200,13 @@ pub(super) fn read_headers(
                             object.set_status(status);
                         }
                         into.stats.record(header.payload_len());
+                        if !was_complete && header.payload_len() == 0
+                            && into.cache.find(location).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed) {
+                            crate::metrics::emit(|| serde_json::json!({
+                                "event": "cache_ready", "track": into.nt.to_string(),
+                                "group_id": location.group, "object_id": location.object
+                            }));
+                        }
                         sub.in_progress.push((location, header.payload_len()));
                         pass.advanced = true;
                         // First real Object at or after an in-flight race's
@@ -206,7 +228,12 @@ pub(super) fn read_headers(
                     // filling this Location disagreed on its content —
                     // nothing to read it into either way, so don't leave the
                     // upstream stream hanging.
-                    Err(JoinError::CacheFull | JoinError::Mismatch) => {
+                    Err(e @ (JoinError::CacheFull | JoinError::Mismatch)) => {
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "cache_rejected", "track": into.nt.to_string(),
+                            "group_id": location.group, "object_id": location.object,
+                            "reason": format!("{e:?}")
+                        }));
                         session.cancel_recv_obj(alias, location, t);
                         into.stats.canceled += 1;
                     }
@@ -224,14 +251,28 @@ pub(super) fn read_headers(
                 pass.progress = true;
             }
             Ok(moq_core::RecvObjHdr::Datagram { location, publisher_priority, end_of_group, status, properties, payload }) => {
+                let was_complete = !crate::metrics::enabled() || into.cache.find(location).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed);
                 match put_datagram(into.cache, location, publisher_priority, end_of_group, status, properties, &payload) {
                     Ok(evicted) => {
                         cache_to_moq::mark_evicted(into.aliases.iter_mut().map(|a| &mut a.state), &evicted);
                         into.stats.record(payload.len());
+                        if !was_complete && into.cache.find(location).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed) {
+                            crate::metrics::emit(|| serde_json::json!({
+                                "event": "cache_ready", "track": into.nt.to_string(),
+                                "group_id": location.group, "object_id": location.object
+                            }));
+                        }
                         pass.progress = true;
                         pass.advanced = true;
                     }
-                    Err(JoinError::CacheFull | JoinError::Mismatch) => into.stats.canceled += 1,
+                    Err(e @ (JoinError::CacheFull | JoinError::Mismatch)) => {
+                        into.stats.canceled += 1;
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "cache_rejected", "track": into.nt.to_string(),
+                            "group_id": location.group, "object_id": location.object,
+                            "reason": format!("{e:?}")
+                        }));
+                    }
                 }
             }
             Err(moq_core::Error::Done) => return (pass, None),
@@ -270,7 +311,14 @@ pub(super) fn read_payloads(
         let chunk = &mut scratch[..(payload_len - received).min(RECV_CHUNK)];
         match session.recv_obj_pld(alias, loc, chunk, t) {
             Ok(n) if n > 0 => {
+                let was_complete = !crate::metrics::enabled() || into.cache.find(loc).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed);
                 fold(into.cache, loc, received + n, &chunk[..n]);
+                if !was_complete && into.cache.find(loc).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed) {
+                    crate::metrics::emit(|| serde_json::json!({
+                        "event": "cache_ready", "track": into.nt.to_string(),
+                        "group_id": loc.group, "object_id": loc.object
+                    }));
+                }
                 pass.progress = true;
                 pass.advanced = true;
                 if received + n >= payload_len {

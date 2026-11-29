@@ -277,12 +277,12 @@ pub struct Args {
 
     /// qlog verbosity: which native `quic:*` events quiche writes.
     /// - `core`: packet_sent/received, recovery_metrics_updated, packet_lost only
-    /// - `base` (default): core + `stream_data_moved` (high volume, dominates CPU at high rates)
-    /// - `extra`: everything
+    /// - `base`: core + `stream_data_moved` (high volume, dominates CPU at high rates)
+    /// - `extra` (default): everything
     /// - `moqt`: no quiche events, only moq_core's own `moqt:*`
     ///
     /// Doesn't affect moq_core's `moqt:*` events, which are unconditional.
-    #[arg(long = "qlog-level", default_value = "base")]
+    #[arg(long = "qlog-level", default_value = "extra")]
     pub qlog_level: QlogLevelArg,
 
     /// Pin the MoQ-transport draft version used during SETUP to exactly this
@@ -537,7 +537,7 @@ impl Args {
             }
             if self.reconnect || self.no_migration || self.keepalive != 0 || self.keepalive_no_pto_limit
                 || self.timeout != 30_000 || self.ssl_key_log_file.is_some() || self.qlog_dir.is_some()
-                || self.qlog_level != QlogLevelArg::Base || self.active_conn_id_limit.is_some()
+                || self.qlog_level != QlogLevelArg::Extra || self.active_conn_id_limit.is_some()
                 || self.max_cwnd.is_some() || self.listen_quic() != QuicSettings::default()
                 || self.connect_quic() != QuicSettings::default()
                 || self.sigusr1.iter().chain(&self.sigusr2).any(|action| matches!(action, SigAction::Ping | SigAction::Migrate))
@@ -620,6 +620,7 @@ fn noq_rejects_options_it_cannot_honor() {
         assert!(args.validate().is_err(), "{options:?}");
     }
     let args = Args::try_parse_from(["moq", "--backend", "noq", "--connect", "https://localhost#upstream", "--noq-insecure"]).unwrap();
+    assert_eq!(args.qlog_level, QlogLevelArg::Extra);
     assert!(args.validate().is_ok());
 }
 
