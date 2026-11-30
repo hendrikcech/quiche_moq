@@ -17,10 +17,6 @@ from collections import Counter
 from pathlib import Path
 
 
-# Legacy player logs have no measurement event and used a fixed two-second run.
-RUN_US = 2_000_000
-
-
 def percentile(values, fraction):
     values = sorted(values)
     if not values:
@@ -41,13 +37,9 @@ def number(row, key):
     return int(value) if value is not None and value != "" else None
 
 
-def underruns(buffers, horizon=None):
+def underruns(buffers, horizon):
     buffers = sorted(buffers, key=lambda event: event["observed_us"])
-    starts = [event["observed_us"] for event in buffers
-              if event.get("reason") == "startup"]
-    if horizon is None and not starts:
-        return dict(count=None, duration_us=None, start_us=None, end_us=None)
-    start, end = horizon if horizon is not None else (starts[0], starts[0] + RUN_US)
+    start, end = horizon
     since = None
     count = duration = 0
     for event in buffers:
@@ -75,13 +67,11 @@ def summarize(root):
     with (root / "client/player.jsonl").open() as source:
         events = [json.loads(line) for line in source if line.strip()]
     measurements = [event for event in events if event.get("event") == "measurement"]
-    horizon = None
-    if measurements:
-        if len(measurements) != 1:
-            raise ValueError("expected one player measurement event")
-        horizon = (number(measurements[0], "start_us"), number(measurements[0], "end_us"))
-        if None in horizon or horizon[1] <= horizon[0]:
-            raise ValueError("invalid player measurement horizon")
+    if len(measurements) != 1:
+        raise ValueError("expected one player measurement event")
+    horizon = (number(measurements[0], "start_us"), number(measurements[0], "end_us"))
+    if None in horizon or horizon[1] <= horizon[0]:
+        raise ValueError("invalid player measurement horizon")
     tracks = {}
     for track in sorted({row["track"] for row in rows} |
                         {event["track"] for event in events if "track" in event}):
@@ -144,8 +134,7 @@ def summarize(root):
             absolute_playout_jitter_us=distribution([abs(value) for value in jitter]),
             underrun=underruns(buffers, horizon))
     return dict(run=str(root), percentile_method="linear (n-1)*p",
-                horizon_source="measurement" if horizon else "legacy_startup_plus_2s",
-                tracks=tracks)
+                horizon_source="measurement", tracks=tracks)
 
 
 def main():

@@ -62,8 +62,8 @@ $ moq --connect https://127.0.0.1:8080#upstream --sub chat--messages --out chat-
 ## Nixnet experiment
 
 From the repo root on Linux, run `nix run ./moq_cli/nixnet`. The experiment
-generates test audio and video, sends them through a MoQ relay, and exits
-after FFmpeg decodes both tracks. No display or media download is needed.
+sends video through a MoQ relay and exits after FFmpeg decodes it. No display
+is needed; Nix fetches the pinned source movie.
 
 Run `nix run ./moq_cli/nixnet#noq` for the same experiment over the
 experimental noq WebTransport backend. Outside nixnet, use `moq --backend

@@ -4,6 +4,7 @@ import csv
 import datetime
 import json
 import re
+import subprocess
 import sys
 from bisect import bisect_right
 from collections import defaultdict
@@ -30,6 +31,27 @@ def unique(items):
     return items[0] if len(items) == 1 else None
 
 
+def observed_time(row):
+    timestamp = row.get("observed_us")
+    return float("inf") if timestamp in (None, "") else timestamp
+
+
+def read_qlog(path):
+    def parse(lines):
+        return [json.loads(line, parse_float=Decimal)
+                for record in lines if (line := record.lstrip("\x1e").strip())]
+
+    if path.suffix == ".zst":
+        command = ["zstd", "-dc", "--", str(path)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+            records = parse(process.stdout)
+            if process.wait() != 0:
+                raise subprocess.CalledProcessError(process.returncode, command)
+            return records
+    with path.open() as source:
+        return parse(source)
+
+
 def qlog_reference(records):
     for record in records:
         reference = record.get("trace", {}).get("common_fields", {}).get("reference_time", {})
@@ -51,14 +73,13 @@ def export(root):
     nodes = sorted(p.parent for p in root.glob("*/app.jsonl"))
     if not source or not player or not nodes:
         raise ValueError("missing source, player, or application records")
-    expected = {(track, stage) for track in ("tos--video", "tos--audio")
-                for stage in ("enc_post", "mux_pre")}
-    if not expected <= {(e.get("track"), e.get("stage")) for e in source}:
-        raise ValueError("missing track/stage in FFmpeg packet statistics")
-    if not {"tos--video", "tos--audio"} <= {
-        e.get("track") for e in player if e.get("event") == "playout" and e.get("played_us") is not None
+    if not {"enc_post", "mux_pre"} <= {
+        e.get("stage") for e in source if e.get("track") == "tos--video"
     }:
-        raise ValueError("player did not play both tracks")
+        raise ValueError("missing video encoder or mux packet statistics")
+    if not any(e.get("event") == "playout" and e.get("track") == "tos--video"
+               and e.get("played_us") is not None for e in player):
+        raise ValueError("player did not play video")
     apps = {node.name: list(jsonl(node / "app.jsonl")) for node in nodes}
     if not {"server", "client"} <= apps.keys() or not all(apps.values()):
         raise ValueError("missing or empty application trace")
@@ -88,7 +109,7 @@ def export(root):
     for event in source:
         if event["stage"] == "mux_pre":
             mux[(event["track"], event["seq"])].append(event)
-    # MP4 can shift AAC DTS for priming. Accept a shift only when a unique
+    # MP4 can shift the DTS origin. Accept a shift only when a unique
     # majority of size-matched packets supports it; individual joins stay unique.
     shifts = {}
     for track in {e["track"] for e in source}:
@@ -201,8 +222,7 @@ def export(root):
     logs = []
     for node in nodes:
         for path in sorted((node / "qlog").glob("*")):
-            records = [json.loads(line.lstrip("\x1e"), parse_float=Decimal) for line in path.read_text().splitlines()
-                       if line.lstrip("\x1e").strip()]
+            records = read_qlog(path)
             ids = [r["data"] for r in records if r.get("name") == "moq_cli:connection_ids"]
             logs.append((node.name, path.name, records, unique(ids)))
     if not logs:
@@ -265,6 +285,8 @@ def export(root):
           "fragment_seq", "output_dts", "output_timescale", "declared_duration_ticks", "payload_byte_offset",
           "decoded_ready_us", "playout_due_us", "played_us", "media_pts_us", "duration_us",
           "latency_us", "playout_lateness_us", "played_interval_us", "jitter_us", "status"], frames)
+    transport.sort(key=observed_time)
+    buffers.sort(key=observed_time)
     write(root / "transport.csv", ["source", "node", "peer", "event", "observed_us", "qlog_time", "qlog_file",
           "local_cid", "peer_cid", "hop_id", "direction", "track", "track_alias", "stream_id", "group_id", "subgroup_id",
           "object_id", "object_payload_length", "object_status", "outcome", "reason", "state",

@@ -16,40 +16,43 @@ runs standard noq, so the relay-to-publisher hop remains single-path.
 - Additional subscriber-to-relay link: `3.0.0.1:4443` to `3.0.0.2:443`, 25 ms per direction.
 - Relay-to-publisher link: `2.0.0.1` to `2.0.0.2`, 5 ms per direction.
 
-The run fails unless FFmpeg decodes both tracks and the subscriber logs the
+The run fails unless FFmpeg decodes video and the subscriber logs the
 requested scheduler and successful validation of the second path. That proves
 path establishment, not that both paths carried media or that one scheduler
-outperformed the other. All runs store their output under `results/`, with a
-numbered directory per target. The default, `#noq`, and `#noq-local` runs do not
-enable multipath.
+outperformed the other. Launch from anywhere inside the checkout; all runs
+store their output under `moq_cli/nixnet/results/`, with a numbered directory per
+target. The default, `#noq`, and `#noq-local` runs do not enable multipath.
 
 ## Quiche measurement
 
 Run `nix run ./moq_cli/nixnet#measure` from the repository root. This uses the
 same three-node topology as the default smoke test and stores each run in a
-new `results/moq-measure-00`, `results/moq-measure-01`, etc. directory. NixNet refuses to
-overwrite a nonempty explicitly selected run directory. It waits for the
-clocked audio/video player, stops the nodes, and then runs the pinned Python
-standard-library exporter. A failing player or exporter fails the run; keep
-the directory for diagnosis.
+new numbered directory (`moq-measure-00`, `moq-measure-01`, etc.) under
+`moq_cli/nixnet/results/`. NixNet refuses to overwrite a nonempty explicitly
+selected run directory. It waits for the clocked video player, stops the
+nodes, compresses the qlogs with zstd, and runs the pinned Python exporter. A
+failing player or exporter fails the run; keep the directory for diagnosis.
 
 Each node has its own `app.jsonl` and `qlog/`; the client also has
-`player.jsonl`, and the server has `source.jsonl`, timestamped when the four
-FFmpeg encoder/mux stats FIFOs are read. Qlogs are retained unmodified.
+`player.jsonl`, and the server has `source.jsonl`, timestamped when the two
+FFmpeg video encoder/mux stats FIFOs are read. Qlogs are kept losslessly as `.zst`
+archives. The exporter reads both archived and plain qlogs, streaming
+decompressed records without writing unpacked files.
 `transport.csv` keeps the qlog-relative milliseconds as `qlog_time` and
 converts them to Unix microseconds using the qlog header's UTC wall-clock
 reference; without that reference `observed_us` is blank. `frames.csv` contains
 source encoder packets, including packets that could not be joined or played;
 `transport.csv` contains qlog MoQT records and separate application cache
 events, with peers matched only by reciprocal connection IDs; `buffers.csv`
-contains application and player buffer events. Relay nodes are discovered
-from the run directory. Absolute timestamp fields ending in `_us` are Unix
+contains application and player buffer events. Both CSVs sort across hosts by
+`observed_us`, with untimestamped rows last. Relay nodes are discovered from the
+run directory. Absolute timestamp fields ending in `_us` are Unix
 microseconds; media offsets, durations, intervals, latency and jitter are
 microsecond values, not Unix timestamps.
 
 Source-to-ingest joins require matching payload sizes and a uniquely supported
-constant DTS shift (to account for MP4/AAC priming). Output-to-playout joins
-require an exact payload offset and unambiguous events. Missing and ambiguous
+constant DTS shift (to account for a different MP4 timestamp origin).
+Output-to-playout joins require an exact payload offset and unambiguous events. Missing and ambiguous
 joins remain blank and their `status` identifies the missing or ambiguous
 stage. An accepted subscription's explicit start location can classify an
 earlier object as `before_subscription`; absent an unambiguous boundary no
@@ -58,18 +61,20 @@ playout lateness is actual minus scheduled play time, and signed jitter is
 actual spacing minus scheduled spacing, only for adjacent played source units
 with increasing scheduled and media timestamps and no player-reported
 underrun between them. Drops and underruns leave jitter blank; normal variable
-spacing from adaptive MoQ output pacing does not. The player starts after a
-fixed 500 ms contiguous decoded-media target per track; actual buffer depth
-varies, as does the application's adaptive output pacing. Its measurement
+spacing from adaptive MoQ output pacing does not. The player starts after
+500 ms of contiguous decoded video, allowing small timestamp gaps from
+MoQ output pacing. It does not refill to that threshold or reset its
+playback clock after startup. For `#measure`, the measurement
 horizon is two seconds of playout: trailing cached or written units may be
 `playout_missing` simply because they lie beyond that horizon, not because
 they were lost.
 These observations do not reconstruct QUIC byte transfers; qlog,
 application and player evidence have different meanings.
 
-Run the offline fixture with `cd moq_cli/nixnet && python3 -m unittest -v
-test_export`. Re-export a retained run with `python3 moq_cli/nixnet/export.py
-results/moq-measure-00`; raw inputs are never modified.
+For offline checks and re-export, use Python and zstd from `nix develop
+./moq_cli/nixnet` or install them locally. From the repository root, re-export
+a retained run with `python3 moq_cli/nixnet/export.py
+moq_cli/nixnet/results/moq-measure-00`; raw inputs are never modified.
 
 ## LEO: end-to-end versus split relay
 
@@ -94,27 +99,30 @@ player (client) -- LEO -- relay node 1 (relay) -- Internet -- origin -- producer
 - In both modes the producer actively connects to and publishes to the origin.
 
 These are single-path quiche/WebTransport runs, not MPQUIC. All targets use the
-hash-pinned 1920-pixel Tears of Steel movie and its audio, looping at the end.
-The video is re-encoded as H.264 at its native resolution and frame rate;
-audio is encoded as AAC. Encoder settings, cache settings, and the 500 ms player
-startup target are the same in both modes. No bandwidth cap or variable
-delay is added. Link impairments use NixNet's declarative netem settings.
+hash-pinned 1920-pixel Tears of Steel movie, looping at the end. The producer
+publishes only video, re-encoded as H.264 at its native resolution and frame
+rate, with a maximum keyframe interval of 20 frames and no B-frames.
+FFmpeg flushes one MP4 fragment per frame, without waiting for a keyframe.
+Encoder settings, cache settings, and the 500 ms startup threshold are the
+same in both modes. No bandwidth cap or variable delay is added. Link
+impairments use NixNet's declarative netem settings.
 
-Each run plays for 120 seconds and writes a fresh
-`results/moq-measure-leo-direct-00` or `results/moq-measure-leo-split-00` directory, incrementing
-the suffix on subsequent runs. Alongside the existing measurement files,
-the run retains final netem counters (`qdisc.json` per impaired
-node), and `summary.json`. The direct mode's routing-only node has no
-application trace or qlog. Smoke tests and `#measure` still play for two seconds.
+Each LEO run plays for 10 seconds and writes a fresh `moq-measure-leo-direct-00`
+or `moq-measure-leo-split-00` directory under `moq_cli/nixnet/results/`,
+incrementing the suffix on subsequent runs. The run also writes `summary.json`.
+The direct mode's routing-only node has no application trace or qlog.
+Smoke tests and `#measure` still play for two seconds.
 
 Compare retained runs, or regenerate summaries:
 
 ```sh
-python3 moq_cli/nixnet/summary.py results/moq-measure-leo-direct-00 results/moq-measure-leo-split-00
+python3 moq_cli/nixnet/summary.py \
+  moq_cli/nixnet/results/moq-measure-leo-direct-00 \
+  moq_cli/nixnet/results/moq-measure-leo-split-00
 ```
 
-The command writes each run's `summary.json` and prints a JSON array. It reports
-audio and video separately: played frames, late drops, source/playout join
+The command writes each run's `summary.json` and prints a JSON array. For video,
+it reports played frames, late drops, source/playout join
 coverage and statuses, encoder-to-play and encoder-to-decoded-ready latency,
 signed/absolute playout jitter, and underrun count/duration. Percentiles use
 linear interpolation at `(n - 1) * p`; times are microseconds. The latency
@@ -126,18 +134,19 @@ a uniformly slower run need not have more relative outliers.
 Missing joins, pre-subscription packets, and trailing packets beyond the
 measurement horizon are reported separately, **not counted as network
 losses**. Readiness latency includes joined late drops; play latency does not.
-Underruns are clipped to the player's explicit measurement horizon. Startup
-time is excluded from underruns, but latency distributions include played
-startup frames. The unchanged 500 ms buffer and MP4 fragmentation can mask
-network differences, so compare readiness as well as actual playout.
+The summary requires exactly one player `measurement` event and clips
+underruns to its time window. Startup time is excluded from underruns, but
+latency distributions include played startup frames. The 500 ms startup
+threshold can mask network differences, so compare readiness as well as
+actual playout.
 Repeat alternating modes before attributing differences to relaying rather
 than random loss or startup timing.
 
 **Long-run limitation:** the existing fMP4 output writer scales and accumulates
-timestamps according to its cached-object backlog. The roughly one-second source
-fragments can trigger catch-up scaling even on a healthy link, compressing the
-output media clock relative to live production. The fixed-clock player then
-reports progressively late frames. These are real application deadline misses,
+timestamps according to its cached-object backlog. Per-frame fragments remove
+the producer's GOP-sized bursts, but the writer can still advance or delay
+playback relative to live production. If the clock gets ahead, the player
+reports late frames. These are real application deadline misses,
 not inferred packet losses. If this happens, played-only latency and jitter
 have survivor bias, and changing relay placement also changes the pacing input.
 Do not interpret that comparison as an isolated QUIC recovery experiment.

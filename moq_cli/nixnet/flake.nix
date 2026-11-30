@@ -16,6 +16,19 @@
         { pkgs, inputs', ... }:
         let
           nixnet = inputs'.nixnet.legacyPackages;
+          runExperiment = experiment:
+            pkgs.writeShellScriptBin experiment.name ''
+              set -e
+              while [[ ! -f moq_cli/nixnet/flake.nix ]]; do
+                if [[ "$PWD" == / ]]; then
+                  echo "Run this experiment from inside the MoQ checkout." >&2
+                  exit 1
+                fi
+                cd -P -- ./..
+              done
+              cd -- ./moq_cli/nixnet
+              exec ${pkgs.lib.getExe (nixnet.mkExperiment experiment)} "$@"
+            '';
           tosVideoDir = pkgs.fetchzip {
             url = "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/ToS-4k-1920.mov.zip";
             hash = "sha256-d3wRk7jsJRlIKJXtslt/GlvL7esGXzKUkbIKA51WYp8=";
@@ -24,11 +37,12 @@
           config = backend: moq: scheduler: let
             inherit (pkgs.lib) optional optionalAttrs optionalString;
             multipath = scheduler != null;
+            name = if multipath then "moq-mpquic-${scheduler}" else "moq-${backend}";
             edgeMoq = if multipath then "${inputs'.moq.packages.moq-cli-multipath}/bin/moq" else "moq";
             edgeFlags = optionalString multipath " --multipath --scheduler ${scheduler}";
           in {
-            name = if multipath then "moq-mpquic-${scheduler}" else "moq-${backend}";
-            workDir = "./results/${if multipath then "moq-mpquic-${scheduler}" else "moq-${backend}"}-{run}";
+            inherit name;
+            workDir = "./results/${name}-{run}";
             workDirEnsureEmpty = true;
             nodePackages = with pkgs; [
               moq
@@ -54,17 +68,15 @@
                 };
                 scripts.main = {
                   exec = ''
-                    mkfifo /tmp/sv.mp4 /tmp/sa.mp4
+                    mkfifo /tmp/sv.mp4
                     ${edgeMoq} --backend ${backend} ${optionalString (backend == "noq") "--noq-insecure"}${edgeFlags} \
                       --connect https://1.0.0.2${optionalString multipath " --bind 1.0.0.1:0 --additional-path 3.0.0.1:4443=3.0.0.2:443"} \
                       --cache-depth 128 \
                       --sub "tos--video#filter=next-group-start" \
-                      --sub "tos--audio#filter=next-group-start" \
-                      --out "tos--video#file=/tmp/sv.mp4" \
-                      --out "tos--audio#file=/tmp/sa.mp4"${optionalString multipath " >/tmp/moq-subscriber.log 2>&1"} &
+                      --out "tos--video#file=/tmp/sv.mp4"${optionalString multipath " >/tmp/moq-subscriber.log 2>&1"} &
                     trap 'kill "$!" 2>/dev/null || true${optionalString multipath "; wait \"$!\" 2>/dev/null || true; cat /tmp/moq-subscriber.log"}' EXIT
                     timeout 30s ffmpeg -nostdin -v error -xerror -abort_on empty_output_stream \
-                      -i /tmp/sv.mp4 -i /tmp/sa.mp4 -map 0:v -map 1:a -t 2 -f null -
+                      -i /tmp/sv.mp4 -map 0:v:0 -t 2 -f null -
                     ${optionalString multipath ''
                       grep -Eq 'MPQUIC scheduler: ${scheduler}$' /tmp/moq-subscriber.log || {
                         echo "Subscriber did not report scheduler ${scheduler}" >&2
@@ -74,7 +86,7 @@
                         echo "Subscriber did not validate the second path" >&2
                         exit 1
                       }
-                    ''}echo "Decoded audio and video through the MoQ relay"
+                    ''}echo "Decoded video through the MoQ relay"
                   '';
                   await = true;
                 };
@@ -125,21 +137,16 @@
                 ];
                 scripts.main = {
                   exec = ''
-                    mkfifo /tmp/pv.mp4 /tmp/pa.mp4
+                    mkfifo /tmp/pv.mp4
                     ffmpeg -nostdin -y -v error -xerror \
                       -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
-                      -map 0:v -c:v libx264 -preset ultrafast -g 25 -threads 1 \
-                      -movflags empty_moov+default_base_moof+frag_keyframe -f mp4 /tmp/pv.mp4 \
-                      -map 0:a -c:a aac -movflags empty_moov+default_base_moof \
-                      -frag_duration 1000000 -f mp4 /tmp/pa.mp4 &
-                    # Keep the group start and codec config when a whole fragment arrives at once.
+                      -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1 \
+                      -movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4 &
                     moq --backend ${backend} --listen 443 \
                       --pub tos \
                       --cache-depth 128 \
                       --pub "tos--video#passive" \
-                      --pub "tos--audio#passive" \
-                      --in "tos--video#file=/tmp/pv.mp4" \
-                      --in "tos--audio#file=/tmp/pa.mp4"
+                      --in "tos--video#file=/tmp/pv.mp4"
                   '';
                 };
               };
@@ -187,24 +194,26 @@
             leo = mode != null;
             split = mode == "split";
             name = "moq-measure" + pkgs.lib.optionalString leo "-leo-${mode}";
-            duration = if leo then 120 else 2;
+            duration = if leo then 10 else 2;
           in pkgs.lib.recursiveUpdate (pkgs.lib.recursiveUpdate (config "quiche" inputs'.moq.packages.moq-cli null) ({
             inherit name;
             workDir = "./results/${name}-{run}";
             workDirEnsureEmpty = true;
             nodePackages = [ inputs'.moq.packages.moq-cli pkgs.coreutils pkgs.ffmpeg-headless pkgs.python3 player ];
+            testbedPackages = pkgs.lib.mkOptionDefault [ pkgs.zstd ];
             postRun = ''
-              # The publisher wrapper also drains the FFmpeg stats collector.
-              timeout 15s ${pkgs.bash}/bin/bash -c 'while [ ! -f server/.done ]; do sleep 0.1; done' || {
+              timeout 15s ${pkgs.bash}/bin/bash -c '
+                until [ -f server/.moq-done ] && [ -f server/.stats-done ]; do sleep 0.1; done
+              ' || {
                 echo "measurement teardown did not complete for server" >&2
                 exit 1
               }
-              rm server/.done
-              ${pkgs.lib.optionalString leo ''
-                for node in client relay origin; do
-                  ip netns exec "$node" ${pkgs.iproute2}/bin/tc -j -s qdisc show > "$node/qdisc.json"
-                done
-              ''}
+              rm server/.moq-done server/.stats-done
+              for qlog in */qlog/*.sqlog */qlog/*.qlog; do
+                if [[ -f "$qlog" ]]; then
+                  zstd -q --rm -- "$qlog"
+                fi
+              done
               ${pkgs.python3}/bin/python3 ${./export.py} .
             '' + pkgs.lib.optionalString leo ''
               ${pkgs.python3}/bin/python3 ${./summary.py} .
@@ -213,58 +222,54 @@
             nodes.relay.workDir = "relay";
             nodes.server.workDir = "server";
             postSetup = ''
-              jail enter client ${pkgs.bash}/bin/bash -c 'mkdir -p qlog; mkfifo /tmp/sv.mp4 /tmp/sa.mp4'
+              jail enter client ${pkgs.bash}/bin/bash -c 'mkdir -p qlog; mkfifo /tmp/sv.mp4'
+              jail enter server ${pkgs.bash}/bin/bash -c '
+                mkdir -p qlog
+                mkfifo /tmp/pv.mp4 /tmp/video-enc /tmp/video-mux
+              '
             '';
             nodes.client.scripts = {
               moq.exec = ''
                 export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
                 exec moq --backend quiche --connect https://${if leo && !split then "2.0.0.2" else "1.0.0.2"} --cache-depth 128 \
-                --sub "tos--video#filter=next-group-start" --sub "tos--audio#filter=next-group-start" \
-                --out "tos--video#file=/tmp/sv.mp4" --out "tos--audio#file=/tmp/sa.mp4"
+                --sub "tos--video#filter=next-group-start" \
+                --out "tos--video#file=/tmp/sv.mp4"
               '';
               main = {
                 await = true;
                 exec = ''
-                  exec timeout ${toString (duration + 45)}s measure-player /tmp/sv.mp4 /tmp/sa.mp4 "$PWD/player.jsonl" ${toString duration}
+                  exec timeout ${toString (duration + 45)}s measure-player /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}
                 '';
               };
             };
             nodes.relay.scripts.main.exec =
               if leo && !split then ""
               else measureRelay "2.0.0.2";
-            nodes.server.scripts.main.exec = ''
-              export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
-              mkdir -p "$QLOGDIR"
-              mkfifo /tmp/pv.mp4 /tmp/pa.mp4 /tmp/video-enc /tmp/video-mux /tmp/audio-enc /tmp/audio-mux
-              python3 ${./collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux /tmp/audio-enc /tmp/audio-mux &
-              collector=$!
-              ffmpeg -nostdin -y -v error -xerror \
-                -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
-                -map 0:v -c:v libx264 -preset ultrafast -g 25 -bf 0 -threads 1 \
-                -stats_enc_post /tmp/video-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                -stats_mux_pre /tmp/video-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                -movflags empty_moov+default_base_moof+frag_keyframe -f mp4 /tmp/pv.mp4 \
-                -map 0:a -c:a aac \
-                -stats_enc_post /tmp/audio-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                -stats_mux_pre /tmp/audio-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                -movflags empty_moov+default_base_moof -frag_duration 1000000 -f mp4 /tmp/pa.mp4 &
-              encoder=$!
-              cleanup() {
+            nodes.server.scripts = {
+              main.exec = ''
+                export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
+                # The jail launcher can exit before MoQ finishes flushing its qlog.
+                trap ':' INT TERM
+                trap 'touch .moq-done' EXIT
+                moq --backend quiche ${if leo then "--connect https://3.0.0.1" else "--listen 443"} --pub tos --cache-depth 128 \
+                  --pub "tos--video#passive" \
+                  --in "tos--video#file=/tmp/pv.mp4"
+              '';
+              ffmpeg.exec = ''
+                exec ffmpeg -nostdin -y -v error -xerror \
+                  -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
+                  -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1 \
+                  -stats_enc_post /tmp/video-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
+                  -stats_mux_pre /tmp/video-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
+                  -movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4
+              '';
+              collect.exec = ''
+                # Drain the stats FIFOs to EOF even if the jail launcher is stopped.
                 trap "" INT TERM
-                kill -INT "$encoder" "$publisher" 2>/dev/null || true
-                wait "$encoder" 2>/dev/null || true
-                wait "$publisher" 2>/dev/null || true
-                wait "$collector"
-                touch .done
-              }
-              trap cleanup EXIT
-              trap 'exit 0' INT TERM
-              moq --backend quiche ${if leo then "--connect https://3.0.0.1" else "--listen 443"} --pub tos --cache-depth 128 \
-                --pub "tos--video#passive" --pub "tos--audio#passive" \
-                --in "tos--video#file=/tmp/pv.mp4" --in "tos--audio#file=/tmp/pa.mp4" &
-              publisher=$!
-              wait "$publisher"
-            '';
+                python3 ${./collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux
+                touch .stats-done
+              '';
+            };
           })) (pkgs.lib.optionalAttrs leo {
             nodes = {
               client = {
@@ -308,14 +313,15 @@
           });
         in
         {
-          packages.default = nixnet.mkExperiment (config "quiche" inputs'.moq.packages.moq-cli null);
-          packages.noq = nixnet.mkExperiment (config "noq" inputs'.moq.packages.moq-cli null);
-          packages.noq-local = nixnet.mkExperiment (config "noq" inputs'.moq.packages.moq-cli-local-noq null);
-          packages.measure = nixnet.mkExperiment measure;
-          packages.measure-leo-direct = nixnet.mkExperiment (measurement "direct");
-          packages.measure-leo-split = nixnet.mkExperiment (measurement "split");
-          packages.mpquic-min-rtt = nixnet.mkExperiment (config "noq" inputs'.moq.packages.moq-cli "min-rtt");
-          packages.mpquic-blest = nixnet.mkExperiment (config "noq" inputs'.moq.packages.moq-cli "blest");
+          devShells.default = pkgs.mkShell { packages = [ pkgs.python3 pkgs.zstd ]; };
+          packages.default = runExperiment (config "quiche" inputs'.moq.packages.moq-cli null);
+          packages.noq = runExperiment (config "noq" inputs'.moq.packages.moq-cli null);
+          packages.noq-local = runExperiment (config "noq" inputs'.moq.packages.moq-cli-local-noq null);
+          packages.measure = runExperiment measure;
+          packages.measure-leo-direct = runExperiment (measurement "direct");
+          packages.measure-leo-split = runExperiment (measurement "split");
+          packages.mpquic-min-rtt = runExperiment (config "noq" inputs'.moq.packages.moq-cli "min-rtt");
+          packages.mpquic-blest = runExperiment (config "noq" inputs'.moq.packages.moq-cli "blest");
           packages.mermaid = nixnet.mkMermaid (config "quiche" inputs'.moq.packages.moq-cli null);
           packages.mermaid-svg = nixnet.mkMermaidSvg (config "quiche" inputs'.moq.packages.moq-cli null);
         };
