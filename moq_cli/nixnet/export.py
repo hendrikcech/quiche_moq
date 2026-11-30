@@ -293,7 +293,7 @@ def export(root):
           "request_id", "start_group_id", "start_object_id"], transport)
     write(root / "buffers.csv", ["source", "node", "event", "track", "observed_us", "stage", "reason",
           "ready_count", "pacing_backlog_objects", "pacing_factor", "playhead_us", "contiguous_ready_us",
-          "startup_target_us", "underrun"], buffers)
+          "startup_target_us", "playback_rate_pct", "estimated_live_lag_us", "underrun"], buffers)
     if not any(row["status"] == "played" and row.get("played_us") is not None for row in frames):
         raise ValueError("incomplete measurement: no source packet joined to a played unit; see frames.csv")
     if not paired["tx"] & paired["rx"]:

@@ -3,7 +3,7 @@
 
 All times are microseconds. Percentiles use linear interpolation at (n - 1) * p.
 Playback counts come from player events, never from absent source/export joins.
-Readiness includes uniquely joined played/late_drop events; play latency and
+Readiness includes uniquely joined played and dropped events; play latency and
 exported jitter include only played events. Jitter is signed interval error
 relative to deadlines; absolute jitter percentiles describe its magnitude.
 Outliers strictly exceed the track's own play-latency median plus the median
@@ -90,7 +90,7 @@ def summarize(root):
         for row in frames:
             offset = number(row, "payload_byte_offset")
             if (offset is None or raw_offsets[offset] != 1 or frame_offsets[offset] != 1
-                    or row["status"] not in ("played", "late_drop")):
+                    or row["status"] not in ("played", "late_drop", "catchup_drop")):
                 continue
             event = by_offset[offset]
             if event.get("outcome") != row["status"]:
@@ -117,6 +117,7 @@ def summarize(root):
         tracks[track] = dict(
             played_frames=len(played),
             late_drop=sum(event.get("outcome") == "late_drop" for event in playout),
+            catchup_drop=sum(event.get("outcome") == "catchup_drop" for event in playout),
             source_rows=len(frames),
             export_status_counts=dict(sorted(Counter(row["status"] for row in frames).items())),
             join_coverage=dict(
@@ -134,7 +135,8 @@ def summarize(root):
             absolute_playout_jitter_us=distribution([abs(value) for value in jitter]),
             underrun=underruns(buffers, horizon))
     return dict(run=str(root), percentile_method="linear (n-1)*p",
-                horizon_source="measurement", tracks=tracks)
+                horizon_source="measurement", profile=measurements[0].get("profile"),
+                target_us=measurements[0].get("target_us"), tracks=tracks)
 
 
 def main():

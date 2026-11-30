@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <getopt.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -14,12 +15,16 @@
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 
-/* Fixed 500 ms startup buffer; default to two monotonic seconds. A frame
-   arriving at least one duration after its deadline is dropped. */
 #define CAPACITY 256
-#define TARGET_US 500000
+#define DEFAULT_TARGET_US 500000
+#define SPORTS_LIMIT_US 2000000
 #define RUN_US 2000000
 #define GAP_TOLERANCE_US 2000
+
+enum Profile { FIXED, LIVE_SPORTS, CLOUD_GAMING };
+static const char *const profiles[] = { "fixed", "live-sports", "cloud-gaming" };
+static enum Profile profile;
+static int target_us = DEFAULT_TARGET_US;
 
 typedef struct {
     int64_t pts, duration, offset, ready;
@@ -36,8 +41,8 @@ static Track video;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed;
 static FILE *output;
-static int started;
-static int64_t start_mono, base_pts, wall_offset;
+static int started, rate = 100;
+static int64_t clock_mono, clock_pts, wall_offset, live_origin = INT64_MAX;
 
 static int64_t now_us(clockid_t clock)
 {
@@ -51,13 +56,33 @@ static int64_t wall_us(void)
     return now_us(CLOCK_MONOTONIC) + wall_offset;
 }
 
+static int64_t media_at(int64_t mono)
+{
+    return clock_pts + (mono - clock_mono) * rate / 100;
+}
+
+static int64_t deadline(int64_t pts)
+{
+    return clock_mono + (pts - clock_pts) * 100 / rate;
+}
+
+static int64_t live_lag(int64_t now, int64_t playhead)
+{
+    return now - live_origin - playhead;
+}
+
+static int touches(const Unit *u, int64_t end)
+{
+    /* Adjacent MoQ samples can use different pacing bands (90–105%). */
+    return u->pts <= end + GAP_TOLERANCE_US + u->duration / 6;
+}
+
 static int64_t contiguous(Track *t, int64_t playhead)
 {
     int64_t end = t->active_until > playhead ? t->active_until : playhead;
     for (int i = 0; i < t->count; i++) {
         Unit *u = &t->queue[(t->head + i) % CAPACITY];
-        /* Adjacent MoQ samples can use different pacing bands (90–105%). */
-        if (u->pts > end + GAP_TOLERANCE_US + u->duration / 6)
+        if (!touches(u, end))
             break;
         if (u->pts + u->duration > end)
             end = u->pts + u->duration;
@@ -72,9 +97,13 @@ static void buffer_event(Track *t, const char *reason, int64_t playhead)
             "\"observed_us\":%" PRId64 ",\"stage\":\"decoded_playout\","
             "\"reason\":\"%s\",\"ready_count\":%d,\"playhead_us\":%" PRId64
             ",\"contiguous_ready_us\":%" PRId64 ",\"startup_target_us\":%d,"
-            "\"underrun\":%s}\n", wall_us(), reason, t->count,
-            playhead, contiguous(t, playhead), TARGET_US,
+            "\"playback_rate_pct\":%d,\"underrun\":%s", wall_us(), reason, t->count,
+            playhead, contiguous(t, playhead), target_us, rate,
             t->underrun ? "true" : "false");
+    if (profile == LIVE_SPORTS && started)
+        fprintf(output, ",\"estimated_live_lag_us\":%" PRId64,
+                live_lag(now_us(CLOCK_MONOTONIC), playhead));
+    fputs("}\n", output);
 }
 
 static void enqueue(Track *t, Unit unit)
@@ -83,8 +112,13 @@ static void enqueue(Track *t, Unit unit)
     while (t->count == CAPACITY)
         pthread_cond_wait(&changed, &mutex);
     t->queue[(t->head + t->count++) % CAPACITY] = unit;
-    int64_t head = started ? base_pts + now_us(CLOCK_MONOTONIC) - start_mono
-                           : t->queue[t->head].pts;
+    /* shortcut: infer a 1x source clock from the fastest decode arrival; use
+       producer timestamps if the source is not clocked at 1x or absolute lag matters. */
+    int64_t origin = unit.ready - wall_offset - unit.pts;
+    if (profile == LIVE_SPORTS && origin < live_origin)
+        live_origin = origin;
+    int64_t head = started ? media_at(now_us(CLOCK_MONOTONIC))
+                            : t->queue[t->head].pts;
     buffer_event(t, "decoded", head);
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&mutex);
@@ -150,6 +184,8 @@ static void *reader(void *arg)
         avcodec_parameters_to_context(codec, stream->codecpar) < 0)
         goto done;
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    if (profile == CLOUD_GAMING)
+        codec->thread_count = 1;
     if (avcodec_open2(codec, decoder, NULL) < 0 ||
         !(packet = av_packet_alloc()) || !(frame = av_frame_alloc()))
         goto done;
@@ -190,26 +226,139 @@ static void wait_until(int64_t deadline)
     pthread_cond_timedwait(&changed, &mutex, &ts);
 }
 
+static void consume(Track *t, int64_t now, int64_t due, const char *drop)
+{
+    Unit u = t->queue[t->head];
+    t->head = (t->head + 1) % CAPACITY;
+    t->count--;
+    fprintf(output, "{\"event\":\"playout\",\"track\":\"tos--video\","
+            "\"observed_us\":%" PRId64 ",\"payload_byte_offset\":%" PRId64
+            ",\"decoded_ready_us\":%" PRId64 ",\"playout_due_us\":%" PRId64
+            ",\"media_pts_us\":%" PRId64 ",\"duration_us\":%" PRId64
+            ",\"outcome\":\"%s\"", now + wall_offset, u.offset, u.ready,
+            due + wall_offset, u.pts, u.duration, drop ? drop : "played");
+    if (!drop) {
+        fprintf(output, ",\"played_us\":%" PRId64, now + wall_offset);
+        t->played++;
+        if (u.pts + u.duration > t->active_until)
+            t->active_until = u.pts + u.duration;
+    }
+    fputs("}\n", output);
+    buffer_event(t, drop ? drop : "played", media_at(now));
+    pthread_cond_broadcast(&changed);
+}
+
+static void sports_clock(Track *t, int64_t now)
+{
+    int64_t playhead = media_at(now);
+    int64_t lag = live_lag(now, playhead);
+    if (lag >= SPORTS_LIMIT_US && t->count > 1 &&
+        t->queue[(t->head + t->count - 1) % CAPACITY].pts > playhead + target_us) {
+        /* All queued frames are already decoded: seeking here cannot break references. */
+        int skip = t->count - 1;
+        const Unit *last = &t->queue[(t->head + skip) % CAPACITY];
+        int64_t end = last->pts + last->duration;
+        while (skip > 0 && end - t->queue[(t->head + skip) % CAPACITY].pts < target_us) {
+            Unit *prev = &t->queue[(t->head + skip - 1) % CAPACITY];
+            Unit *next = &t->queue[(t->head + skip) % CAPACITY];
+            if (!touches(next, prev->pts + prev->duration))
+                break;
+            skip--;
+        }
+        int64_t next_pts = t->queue[(t->head + skip) % CAPACITY].pts;
+        if (skip && next_pts > playhead) {
+            for (; skip > 0; skip--)
+                consume(t, now, deadline(t->queue[t->head].pts), "catchup_drop");
+            clock_mono = now;
+            clock_pts = playhead = next_pts;
+            lag = live_lag(now, playhead);
+        }
+    }
+
+    int next_rate = 100;
+    if (t->count && lag > target_us + t->queue[t->head].duration / 2 &&
+        contiguous(t, playhead) >= target_us)
+        next_rate = 103;
+    if (rate != next_rate) {
+        clock_mono = now;
+        clock_pts = playhead;
+        rate = next_rate;
+        buffer_event(t, "rate_change", playhead);
+    }
+}
+
+static long bounded_integer(const char *arg, long max)
+{
+    char *end;
+    errno = 0;
+    long value = strtol(arg, &end, 10);
+    return errno || end == arg || *end || value < 1 || value > max ? 0 : value;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 3 && argc != 4) {
-        fprintf(stderr, "usage: measure-player VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n");
+    static const struct option options[] = {
+        { "profile", required_argument, NULL, 'p' },
+        { "target-ms", required_argument, NULL, 't' },
+        { "help", no_argument, NULL, 'h' },
+        { 0 }
+    };
+    const char *usage = "usage: measure-player [--profile fixed|live-sports|cloud-gaming]"
+                        " [--target-ms 1..1999] VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n";
+    int opt, custom_target = 0;
+    while ((opt = getopt_long(argc, argv, "+", options, NULL)) != -1) {
+        if (opt == 'h') {
+            fputs(usage, stdout);
+            return 0;
+        }
+        if (opt == 'p') {
+            if (!strcmp(optarg, "fixed"))
+                profile = FIXED;
+            else if (!strcmp(optarg, "live-sports"))
+                profile = LIVE_SPORTS;
+            else if (!strcmp(optarg, "cloud-gaming"))
+                profile = CLOUD_GAMING;
+            else {
+                fprintf(stderr, "unknown playback profile: %s\n", optarg);
+                return 2;
+            }
+        } else if (opt == 't') {
+            custom_target = (int)bounded_integer(optarg, SPORTS_LIMIT_US / 1000 - 1);
+            if (!custom_target) {
+                fprintf(stderr, "--target-ms must be an integer between 1 and 1999\n");
+                return 2;
+            }
+        } else {
+            fputs(usage, stderr);
+            return 2;
+        }
+    }
+    if (custom_target && profile != LIVE_SPORTS) {
+        fprintf(stderr, "--target-ms requires --profile live-sports\n");
+        return 2;
+    }
+    if (profile == CLOUD_GAMING)
+        target_us = 0;
+    else if (custom_target)
+        target_us = custom_target * 1000;
+
+    int positional = argc - optind;
+    if (positional != 2 && positional != 3) {
+        fputs(usage, stderr);
         return 2;
     }
     int64_t run_us = RUN_US;
-    if (argc == 4) {
-        char *end;
-        errno = 0;
-        long seconds = strtol(argv[3], &end, 10);
-        if (errno || end == argv[3] || *end || seconds < 1 || seconds > 3600) {
+    if (positional == 3) {
+        long seconds = bounded_integer(argv[optind + 2], 3600);
+        if (!seconds) {
             fprintf(stderr, "DURATION_SECONDS must be an integer between 1 and 3600\n");
             return 2;
         }
         run_us = (int64_t)seconds * 1000000;
     }
-    output = fopen(argv[2], "w");
+    output = fopen(argv[optind + 1], "w");
     if (!output) {
-        perror(argv[2]);
+        perror(argv[optind + 1]);
         return 1;
     }
     setvbuf(output, NULL, _IOLBF, 0);
@@ -220,7 +369,7 @@ int main(int argc, char **argv)
     pthread_cond_init(&changed, &attr);
     pthread_condattr_destroy(&attr);
     Track *t = &video;
-    t->path = argv[1];
+    t->path = argv[optind];
     pthread_t thread;
     if (pthread_create(&thread, NULL, reader, t)) {
         fprintf(stderr, "cannot start reader\n");
@@ -229,7 +378,7 @@ int main(int argc, char **argv)
 
     pthread_mutex_lock(&mutex);
     for (;;) {
-        int ready = t->count && contiguous(t, t->queue[t->head].pts) >= TARGET_US;
+        int ready = t->count && contiguous(t, t->queue[t->head].pts) >= target_us;
         if (t->failed || (t->eof && !ready)) {
             fprintf(stderr, "insufficient startup media\n");
             return 1;
@@ -237,58 +386,58 @@ int main(int argc, char **argv)
         if (ready)
             break;
         if (t->count == CAPACITY) {
-            fprintf(stderr, "video startup buffer filled without 500 ms of contiguous media\n");
+            fprintf(stderr, "video startup buffer filled without %d ms of contiguous media\n",
+                    target_us / 1000);
             return 1;
         }
         pthread_cond_wait(&changed, &mutex);
     }
-    base_pts = t->queue[t->head].pts;
-    start_mono = now_us(CLOCK_MONOTONIC);
+    clock_pts = t->queue[t->head].pts;
+    clock_mono = now_us(CLOCK_MONOTONIC);
+    int64_t end = clock_mono + run_us;
     started = 1;
     fprintf(output, "{\"event\":\"measurement\",\"start_us\":%" PRId64
-            ",\"end_us\":%" PRId64 ",\"duration_us\":%" PRId64 "}\n",
-            start_mono + wall_offset, start_mono + wall_offset + run_us, run_us);
-    buffer_event(t, "startup", base_pts);
+            ",\"end_us\":%" PRId64 ",\"duration_us\":%" PRId64
+            ",\"profile\":\"%s\",\"target_us\":%d}\n",
+            clock_mono + wall_offset, end + wall_offset, run_us, profiles[profile], target_us);
+    buffer_event(t, "startup", clock_pts);
 
-    while (now_us(CLOCK_MONOTONIC) < start_mono + run_us) {
-        int64_t wake = start_mono + run_us;
+    int64_t now;
+    while ((now = now_us(CLOCK_MONOTONIC)) < end) {
+        int64_t wake = end;
         if (t->failed) {
             fprintf(stderr, "video reader failed\n");
             return 1;
         }
-        while (t->count) {
-            Unit u = t->queue[t->head];
-            int64_t due = start_mono + u.pts - base_pts;
-            int64_t now = now_us(CLOCK_MONOTONIC);
-            if (due > now) {
-                if (due < wake) wake = due;
-                break;
+        if (profile == LIVE_SPORTS)
+            sports_clock(t, now);
+        if (t->count) {
+            Unit *u = &t->queue[t->head];
+            int64_t due = profile == CLOUD_GAMING
+                ? (t->played ? deadline(t->active_until) : clock_mono)
+                : deadline(u->pts);
+            if (due <= now) {
+                if (profile == CLOUD_GAMING) {
+                    while (t->count > 1)
+                        consume(t, now, due, "catchup_drop");
+                    clock_pts = t->queue[t->head].pts;
+                    clock_mono = now;
+                    t->active_until = clock_pts;
+                    /* After a gap the earliest feasible presentation is decode-ready. */
+                    int64_t ready = t->queue[t->head].ready - wall_offset;
+                    consume(t, now, due > ready ? due : ready, NULL);
+                } else {
+                    consume(t, now, due, now >= deadline(u->pts + u->duration) ? "late_drop" : NULL);
+                }
+                continue;
             }
-            t->head = (t->head + 1) % CAPACITY;
-            t->count--;
-            now = now_us(CLOCK_MONOTONIC);
-            int64_t playhead = base_pts + now - start_mono;
-            int late = now >= due + u.duration;
-            fprintf(output, "{\"event\":\"playout\",\"track\":\"tos--video\","
-                    "\"observed_us\":%" PRId64 ",\"payload_byte_offset\":%" PRId64
-                    ",\"decoded_ready_us\":%" PRId64 ",\"playout_due_us\":%" PRId64
-                    ",\"media_pts_us\":%" PRId64 ",\"duration_us\":%" PRId64
-                    ",\"outcome\":\"%s\"", wall_us(), u.offset, u.ready,
-                    due + wall_offset, u.pts, u.duration, late ? "late_drop" : "played");
-            if (!late) {
-                fprintf(output, ",\"played_us\":%" PRId64, now + wall_offset);
-                t->played++;
-                if (u.pts + u.duration > t->active_until)
-                    t->active_until = u.pts + u.duration;
-            }
-            fprintf(output, "}\n");
-            buffer_event(t, late ? "late_drop" : "played", playhead);
-            pthread_cond_broadcast(&changed);
+            if (due < wake) wake = due;
         }
-        int64_t playhead = base_pts + now_us(CLOCK_MONOTONIC) - start_mono;
-        int empty = contiguous(t, playhead) == 0;
+        int64_t playhead = media_at(now);
+        int empty = profile == CLOUD_GAMING
+            ? !t->count && t->active_until <= playhead : contiguous(t, playhead) == 0;
         if (t->active_until > playhead) {
-            int64_t active_end = start_mono + t->active_until - base_pts;
+            int64_t active_end = deadline(t->active_until);
             if (active_end < wake) wake = active_end;
         }
         if (empty != t->underrun) {
@@ -296,7 +445,7 @@ int main(int argc, char **argv)
             buffer_event(t, empty ? "underrun" : "recovered", playhead);
         }
         if (t->eof && !t->count &&
-            t->active_until < base_pts + run_us - GAP_TOLERANCE_US) {
+            deadline(t->active_until) < end - GAP_TOLERANCE_US) {
             fprintf(stderr, "video ended before measurement duration\n");
             return 1;
         }

@@ -60,16 +60,39 @@ such inference is made. Latency is encoder-stat observation to actual play;
 playout lateness is actual minus scheduled play time, and signed jitter is
 actual spacing minus scheduled spacing, only for adjacent played source units
 with increasing scheduled and media timestamps and no player-reported
-underrun between them. Drops and underruns leave jitter blank; normal variable
-spacing from adaptive MoQ output pacing does not. The player starts after
-500 ms of contiguous decoded video, allowing small timestamp gaps from
-MoQ output pacing. It does not refill to that threshold or reset its
-playback clock after startup. For `#measure`, the measurement
-horizon is two seconds of playout: trailing cached or written units may be
+underrun between them. Drops and underruns leave jitter blank. For `#measure`,
+the measurement horizon is two seconds of playout: trailing cached or written units may be
 `playout_missing` simply because they lie beyond that horizon, not because
 they were lost.
 These observations do not reconstruct QUIC byte transfers; qlog,
 application and player evidence have different meanings.
+
+### Playback profiles
+
+```sh
+nix run ./moq_cli/nixnet#measure-leo-direct -- --profile live-sports --target-ms 500
+nix run ./moq_cli/nixnet#measure-leo-split -- --profile cloud-gaming
+```
+
+- **`fixed` (default):** wait for 500 ms of contiguous decoded video, then
+  play at 1×. Use this profile to compare transports.
+- **`live-sports`:** `--target-ms` sets both startup depth and the live-lag
+  target (default 500 ms, range 1–1999 ms). Play at 1×, or at 1.03× when
+  behind target and enough contiguous video is ready. Never slow below 1×.
+  At 2 s of estimated lag, jump forward when a newer decoded position is
+  available, retaining about the target depth when possible. Lag is estimated
+  from the fastest observed decode arrival and the source media clock, so
+  2 s is a catch-up threshold, not an end-to-end latency guarantee.
+- **`cloud-gaming`:** start on the first decoded frame with no startup buffer.
+  Present the freshest decoded frame at each presentation opportunity;
+  replace queued stale frames instead of changing speed. This is a headless
+  playout measurement, not an input-to-photon benchmark.
+
+Both adaptive profiles only skip **decoded** frames. They cannot bypass a
+blocked or slow compressed stream before decode. Intentional skips are logged
+as `catchup_drop`, separately from deadline misses (`late_drop`). The
+standalone player is also available as `nix run ./moq_cli/nixnet#measure-player
+-- --help`.
 
 For offline checks and re-export, use Python and zstd from `nix develop
 ./moq_cli/nixnet` or install them locally. From the repository root, re-export
@@ -103,9 +126,9 @@ hash-pinned 1920-pixel Tears of Steel movie, looping at the end. The producer
 publishes only video, re-encoded as H.264 at its native resolution and frame
 rate, with a maximum keyframe interval of 20 frames and no B-frames.
 FFmpeg flushes one MP4 fragment per frame, without waiting for a keyframe.
-Encoder settings, cache settings, and the 500 ms startup threshold are the
-same in both modes. No bandwidth cap or variable delay is added. Link
-impairments use NixNet's declarative netem settings.
+Encoder and cache settings are the same in both modes. Choose the same
+playback profile and target when comparing them. No bandwidth cap or variable
+delay is added. Link impairments use NixNet's declarative netem settings.
 
 Each LEO run plays for 10 seconds and writes a fresh `moq-measure-leo-direct-00`
 or `moq-measure-leo-split-00` directory under `moq_cli/nixnet/results/`,
@@ -122,7 +145,7 @@ python3 moq_cli/nixnet/summary.py \
 ```
 
 The command writes each run's `summary.json` and prints a JSON array. For video,
-it reports played frames, late drops, source/playout join
+it reports played frames, late drops, catch-up drops, source/playout join
 coverage and statuses, encoder-to-play and encoder-to-decoded-ready latency,
 signed/absolute playout jitter, and underrun count/duration. Percentiles use
 linear interpolation at `(n - 1) * p`; times are microseconds. The latency
@@ -133,26 +156,21 @@ a uniformly slower run need not have more relative outliers.
 
 Missing joins, pre-subscription packets, and trailing packets beyond the
 measurement horizon are reported separately, **not counted as network
-losses**. Readiness latency includes joined late drops; play latency does not.
+losses**. Readiness latency includes joined drops; play latency does not.
 The summary requires exactly one player `measurement` event and clips
 underruns to its time window. Startup time is excluded from underruns, but
-latency distributions include played startup frames. The 500 ms startup
-threshold can mask network differences, so compare readiness as well as
+latency distributions include played startup frames. Startup buffering
+can mask network differences, so compare readiness as well as
 actual playout.
 Repeat alternating modes before attributing differences to relaying rather
 than random loss or startup timing.
 
-**Long-run limitation:** the existing fMP4 output writer scales and accumulates
-timestamps according to its cached-object backlog. Per-frame fragments remove
-the producer's GOP-sized bursts, but the writer can still advance or delay
-playback relative to live production. If the clock gets ahead, the player
-reports late frames. These are real application deadline misses,
-not inferred packet losses. If this happens, played-only latency and jitter
-have survivor bias, and changing relay placement also changes the pacing input.
-Do not interpret that comparison as an isolated QUIC recovery experiment.
-These targets deliberately preserve the application's current behavior.
+The MoQ fMP4 writer preserves source timestamps by default. Its opt-in
+`moq --pace-fmp4-output` flag rewrites timestamps based on cache backlog
+without changing byte emission timing. Leave it off for transport comparisons
+and for the adaptive profiles, which adjust playout without rewriting media.
 
 Offline checks: `python3 -m unittest -v test_export test_summary` from this
 directory. `test-measure-player.py /path/to/measure-player` additionally checks
-FIFO playback, packet offsets, gaps, default/custom duration, and invalid
-duration arguments; it requires `ffmpeg` and `ffprobe` on `PATH`.
+FIFO playback, packet offsets, gaps, CLI validation, and sports and gaming
+recovery from bursty delivery; it requires `ffmpeg` and `ffprobe` on `PATH`.

@@ -16,9 +16,29 @@
         { pkgs, inputs', ... }:
         let
           nixnet = inputs'.nixnet.legacyPackages;
-          runExperiment = experiment:
+          runExperiment = withPlayer: experiment:
+            let
+              stock = nixnet.mkExperiment experiment;
+              # shortcut: NixNet drops extra args; remove once its launcher forwards them.
+              launcher = if !withPlayer then stock else stock.overrideAttrs (old: {
+                installPhase = old.installPhase + ''
+                  substituteInPlace "$out/bin/${experiment.name}" \
+                    --replace-fail '"$0" "$_RUN_NUM" || true' '"$0" "$_RUN_NUM" "''${@:2}" || true' \
+                    --replace-fail '"$(dirname "$_SELF")/.${experiment.name}-wrapped"' \
+                      '"$(dirname "$_SELF")/.${experiment.name}-wrapped" "''${@:2}"'
+                '';
+              });
+            in
             pkgs.writeShellScriptBin experiment.name ''
               set -e
+              ${pkgs.lib.optionalString withPlayer ''
+                if [[ "$#" == 1 && "$1" == --help ]]; then
+                  exec ${pkgs.lib.getExe player} --help
+                fi
+                if [[ "''${1:-}" == --* ]]; then
+                  set -- "" "$@"
+                fi
+              ''}
               while [[ ! -f moq_cli/nixnet/flake.nix ]]; do
                 if [[ "$PWD" == / ]]; then
                   echo "Run this experiment from inside the MoQ checkout." >&2
@@ -27,7 +47,7 @@
                 cd -P -- ./..
               done
               cd -- ./moq_cli/nixnet
-              exec ${pkgs.lib.getExe (nixnet.mkExperiment experiment)} "$@"
+              exec ${pkgs.lib.getExe launcher} "$@"
             '';
           tosVideoDir = pkgs.fetchzip {
             url = "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/ToS-4k-1920.mov.zip";
@@ -181,6 +201,7 @@
               $CC $src -o measure-player $(pkg-config --cflags --libs libavformat libavcodec libavutil) -pthread
             '';
             installPhase = "install -Dm755 measure-player $out/bin/measure-player";
+            meta.mainProgram = "measure-player";
           };
           measureRelay = upstream: ''
             export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
@@ -222,6 +243,9 @@
             nodes.relay.workDir = "relay";
             nodes.server.workDir = "server";
             postSetup = ''
+              if (( $# )); then
+                printf '%s\0' "$@" > client/player-args
+              fi
               jail enter client ${pkgs.bash}/bin/bash -c 'mkdir -p qlog; mkfifo /tmp/sv.mp4'
               jail enter server ${pkgs.bash}/bin/bash -c '
                 mkdir -p qlog
@@ -238,7 +262,11 @@
               main = {
                 await = true;
                 exec = ''
-                  exec timeout ${toString (duration + 45)}s measure-player /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}
+                  args=()
+                  if [[ -f player-args ]]; then
+                    mapfile -d "" -t args < player-args
+                  fi
+                  exec timeout ${toString (duration + 45)}s measure-player "''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}
                 '';
               };
             };
@@ -314,14 +342,15 @@
         in
         {
           devShells.default = pkgs.mkShell { packages = [ pkgs.python3 pkgs.zstd ]; };
-          packages.default = runExperiment (config "quiche" inputs'.moq.packages.moq-cli null);
-          packages.noq = runExperiment (config "noq" inputs'.moq.packages.moq-cli null);
-          packages.noq-local = runExperiment (config "noq" inputs'.moq.packages.moq-cli-local-noq null);
-          packages.measure = runExperiment measure;
-          packages.measure-leo-direct = runExperiment (measurement "direct");
-          packages.measure-leo-split = runExperiment (measurement "split");
-          packages.mpquic-min-rtt = runExperiment (config "noq" inputs'.moq.packages.moq-cli "min-rtt");
-          packages.mpquic-blest = runExperiment (config "noq" inputs'.moq.packages.moq-cli "blest");
+          packages.default = runExperiment false (config "quiche" inputs'.moq.packages.moq-cli null);
+          packages.noq = runExperiment false (config "noq" inputs'.moq.packages.moq-cli null);
+          packages.noq-local = runExperiment false (config "noq" inputs'.moq.packages.moq-cli-local-noq null);
+          packages.measure = runExperiment true measure;
+          packages.measure-leo-direct = runExperiment true (measurement "direct");
+          packages.measure-leo-split = runExperiment true (measurement "split");
+          packages.measure-player = player;
+          packages.mpquic-min-rtt = runExperiment false (config "noq" inputs'.moq.packages.moq-cli "min-rtt");
+          packages.mpquic-blest = runExperiment false (config "noq" inputs'.moq.packages.moq-cli "blest");
           packages.mermaid = nixnet.mkMermaid (config "quiche" inputs'.moq.packages.moq-cli null);
           packages.mermaid-svg = nixnet.mkMermaidSvg (config "quiche" inputs'.moq.packages.moq-cli null);
         };

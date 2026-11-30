@@ -9,7 +9,7 @@ from pathlib import Path
 from summary import distribution, percentile, summarize, underruns
 
 
-def fixture(root):
+def fixture(root, drop="late_drop"):
     rows, events = [], []
     events.append(dict(event="buffer", track="video", observed_us=10,
                        reason="startup", underrun=False))
@@ -25,9 +25,9 @@ def fixture(root):
     events.extend([
         dict(event="playout", track="video", outcome="played", payload_byte_offset=99,
              played_us=9000, decoded_ready_us=8999, duration_us=40),
-        dict(event="playout", track="video", outcome="late_drop", payload_byte_offset=100,
+         dict(event="playout", track="video", outcome=drop, payload_byte_offset=100,
              decoded_ready_us=200, duration_us=40)])
-    rows.append(dict(track="video", status="late_drop", payload_byte_offset=100,
+    rows.append(dict(track="video", status=drop, payload_byte_offset=100,
                      encoded_us=100, jitter_us="", duration_us=40))
     events.append(dict(event="measurement", start_us=100, end_us=120_000_100))
     (root / "client").mkdir()
@@ -82,6 +82,16 @@ class SummaryTest(unittest.TestCase):
                          dict(count=2, duration_us=150, start_us=100, end_us=500))
         self.assertEqual(underruns([], horizon)["duration_us"], 0)
         self.assertEqual(underruns([event(500, True)], horizon)["count"], 0)
+
+    def test_catchup_drops_are_not_late_drops_or_played(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root, drop="catchup_drop")
+            video = summarize(root)["tracks"]["video"]
+        self.assertEqual(video["catchup_drop"], 1)
+        self.assertEqual(video["late_drop"], 0)
+        self.assertEqual(video["encoder_to_play_us"]["count"], 5)
+        self.assertEqual(video["encoder_to_decoded_ready_us"]["count"], 6)
 
     def test_ambiguous_or_invalid_latency_is_not_used(self):
         with tempfile.TemporaryDirectory() as directory:
