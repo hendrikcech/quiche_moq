@@ -54,6 +54,7 @@ impl OutputKind {
 pub struct FileOutputState {
     file: File,
     kind: OutputKind,
+    pace_fmp4: bool,
     track: String,
     metrics: bool,
     written_bytes: u64,
@@ -73,8 +74,8 @@ pub struct FileOutputState {
 }
 
 impl FileOutputState {
-    pub fn new(file: File, kind: OutputKind) -> Self {
-        Self { file, kind, track: String::new(), metrics: crate::metrics::enabled(), written_bytes: 0, staged: None, starved: false, last_written: None, buf: Vec::new(), buf_offset: 0 }
+    pub fn new(file: File, kind: OutputKind, pace_fmp4: bool) -> Self {
+        Self { file, kind, pace_fmp4, track: String::new(), metrics: crate::metrics::enabled(), written_bytes: 0, staged: None, starved: false, last_written: None, buf: Vec::new(), buf_offset: 0 }
     }
 
     pub(crate) fn set_track(&mut self, track: String) { self.track = track; }
@@ -154,22 +155,22 @@ impl FileOutputState {
                     // the gap to the previous sample: its start, and an estimate
                     // of this one's duration (the next sample isn't known yet)
                     let nominal_duration = prev_decode_time.map(|p| decode_time.saturating_sub(p) as u32).unwrap_or(0);
-                    // Nudge the declared fragment duration by how many complete
-                    // objects are already cached ahead of this one, waiting to be
-                    // written: if the sink is falling behind, play the container's
-                    // timeline a touch faster to drain the backlog before it
-                    // becomes unbounded latency; if we're fully caught up (or the
-                    // sink just ran dry), play it a touch slower so the next
-                    // arrival doesn't immediately stutter.
-                    let backlog = count_after(cache, Some(loc));
-                    let duration = moq_pacing::PacingThresholds::FRAGMENT_BACKLOG
-                        .scale(nominal_duration as f32, backlog as f32) as u32;
-                    *output_decode_time = match prev_decode_time {
-                        Some(_) => *output_decode_time + duration as u64,
-                        None => decode_time,
+                    let backlog = if self.pace_fmp4 || self.metrics { count_after(cache, Some(loc)) } else { 0 };
+                    let factor = self.pace_fmp4.then(|| moq_pacing::PacingThresholds::FRAGMENT_BACKLOG.speed_for(backlog as f32));
+                    let (tfdt, duration) = match factor {
+                        Some(factor) => {
+                            // Only change the container clock, not when writes happen.
+                            let duration = (nominal_duration as f32 * factor) as u32;
+                            *output_decode_time = if prev_decode_time.is_some() {
+                                *output_decode_time + duration as u64
+                            } else {
+                                decode_time
+                            };
+                            (*output_decode_time, duration)
+                        },
+                        None => (decode_time, nominal_duration),
                     };
                     *prev_decode_time = Some(decode_time);
-                    let tfdt = *output_decode_time;
                     *seq += 1;
                     let is_sync = props.video_frame_marking()
                         .map(|m| m.is_independent())
@@ -188,8 +189,8 @@ impl FileOutputState {
                         crate::metrics::emit(|| serde_json::json!({
                             "event": "buffer", "track": self.track, "stage": "moq_output",
                             "reason": "fragment_staged", "ready_count": backlog + 1,
-                            "pacing_backlog_objects": backlog,
-                            "pacing_factor": moq_pacing::PacingThresholds::FRAGMENT_BACKLOG.speed_for(backlog as f32)
+                            "pacing_backlog_objects": self.pace_fmp4.then_some(backlog),
+                            "pacing_factor": factor
                         }));
                     }
                     self.buf.extend_from_slice(&fragment);
@@ -219,10 +220,29 @@ mod tests {
     use crate::local_track::LocalTrack;
 
     #[test]
+    fn fmp4_timestamps_are_only_rewritten_with_opt_in() {
+        use clap::Parser;
+        for (args, expected) in [(&["moq"][..], 43_333), (&["moq", "--pace-fmp4-output"], 44_999)] {
+            let args = crate::args::Args::try_parse_from(args.iter().copied()).unwrap();
+            let mut output = FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4(), args.pace_fmp4_output);
+            output.metrics = true;
+            let mut track = LocalTrack::new(8, 1024, 64, None);
+            track.codec_config = Some(b"avc1".to_vec());
+            let (first, _) = track.push_sample(b"first", true, 10_000, false);
+            output.stage_object(track.cache.find(first).unwrap(), &track.cache);
+            assert_eq!(output.staged.as_ref().unwrap()["output_dts"], 10_000);
+            output.drain_pending();
+            let (second, _) = track.push_sample(b"second", false, 43_333, false);
+            output.stage_object(track.cache.find(second).unwrap(), &track.cache);
+            assert_eq!(output.staged.as_ref().unwrap()["output_dts"], expected);
+        }
+    }
+
+    #[test]
     fn staged_payload_offset_includes_init_and_prior_fragments() {
         let file = tempfile::tempfile().unwrap();
         let reader = file.try_clone().unwrap();
-        let mut output = FileOutputState::new(file, OutputKind::fmp4());
+        let mut output = FileOutputState::new(file, OutputKind::fmp4(), false);
         output.metrics = true;
         output.set_track("tos--video".into());
         let mut track = LocalTrack::new(8, 1024, 64, None);
@@ -247,7 +267,7 @@ mod tests {
 
     #[test]
     fn disabled_metrics_do_not_stage_records_or_count_bytes() {
-        let mut output = FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4());
+        let mut output = FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4(), false);
         output.metrics = false;
         let mut track = LocalTrack::new(8, 1024, 64, None);
         track.codec_config = Some(b"avc1".to_vec());
@@ -268,7 +288,7 @@ mod tests {
             cache.begin(NewObject::new(blocked, 1)).unwrap();
             cache.begin(NewObject::new(ready, 1)).unwrap();
             fold(&mut cache, ready, 1, b"x");
-            FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4()).drain(&cache);
+            FileOutputState::new(tempfile::tempfile().unwrap(), OutputKind::fmp4(), false).drain(&cache);
             return;
         }
         let trace = tempfile::NamedTempFile::new().unwrap();

@@ -21,6 +21,10 @@ publish/subscribe roles:
 | `--sub <NS--TRACK[#PARAMS]\|NS--*\|*>` | Subscribe to a track (or wait to be asked with `#passive`). Wildcards always imply `#passive` |
 | `--relay-namespace <NS--*\|*>` | Re-announce namespaces to all peers (discovery hub) |
 
+fMP4 output preserves source timestamps by default. Use `--pace-fmp4-output`
+to opt into rewriting them based on cache backlog. This changes the media
+timeline, not the rate at which MoQ writes bytes or sends packets.
+
 An `https://` target runs the session on WebTransport, a `moqt://` target on
 native QUIC (draft 15+); a listener marked `#native` accepts both.
 `--pub NS--TRACK#datagram` sends the track's objects in datagrams (draft 14+).

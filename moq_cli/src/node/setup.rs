@@ -93,7 +93,7 @@ pub(super) fn setup_from_args(args: &Args) -> ArgSetup {
         let file = open_output(path);
         let fd = file.as_raw_fd();
         if is_pollable(&file, Interest::WRITABLE) { file_output_fds.push(fd); }
-        let mut output = FileOutputState::new(file, oa.output_kind.clone());
+        let mut output = FileOutputState::new(file, oa.output_kind.clone(), args.pace_fmp4_output);
         output.set_track(oa.track.to_string());
         track.file_outputs.push(output);
     }

@@ -219,6 +219,11 @@ pub struct Args {
     #[arg(long = "out", value_name = "NS--TRACK[#file=FILE&format=F&delimiter=BYTE]")]
     pub out: Vec<OutArg>,
 
+    /// Rewrite fMP4 output timestamps based on the cached-object backlog.
+    /// By default, retain source timestamps. This does not pace writes.
+    #[arg(long)]
+    pub pace_fmp4_output: bool,
+
     /// Maximum number of cached objects per track.
     #[arg(long, default_value_t = 16)]
     pub cache_depth: usize,
