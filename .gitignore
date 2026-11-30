@@ -11,3 +11,4 @@
 /qlog
 # nixnet experiment runs, see experiments/
 out/
+results/

@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -13,7 +14,7 @@
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 
-/* Fixed 500 ms startup per track; render for two monotonic seconds. A unit
+/* Fixed 500 ms startup per track; default to two monotonic seconds. A unit
    arriving at least one duration after its deadline is dropped. */
 #define CAPACITY 256
 #define TARGET_US 500000
@@ -195,9 +196,20 @@ static void wait_until(int64_t deadline)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) {
-        fprintf(stderr, "usage: measure-player VIDEO_FIFO AUDIO_FIFO PLAYER_JSONL\n");
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "usage: measure-player VIDEO_FIFO AUDIO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n");
         return 2;
+    }
+    int64_t run_us = RUN_US;
+    if (argc == 5) {
+        char *end;
+        errno = 0;
+        long seconds = strtol(argv[4], &end, 10);
+        if (errno || end == argv[4] || *end || seconds < 1 || seconds > 3600) {
+            fprintf(stderr, "DURATION_SECONDS must be an integer between 1 and 3600\n");
+            return 2;
+        }
+        run_us = (int64_t)seconds * 1000000;
     }
     output = fopen(argv[3], "w");
     if (!output) {
@@ -242,13 +254,16 @@ int main(int argc, char **argv)
         base_pts = tracks[1].queue[tracks[1].head].pts;
     start_mono = now_us(CLOCK_MONOTONIC);
     started = 1;
+    fprintf(output, "{\"event\":\"measurement\",\"start_us\":%" PRId64
+            ",\"end_us\":%" PRId64 ",\"duration_us\":%" PRId64 "}\n",
+            start_mono + wall_offset, start_mono + wall_offset + run_us, run_us);
     for (int i = 0; i < 2; i++)
         buffer_event(&tracks[i], "startup", base_pts);
 
-    while (now_us(CLOCK_MONOTONIC) < start_mono + RUN_US) {
+    while (now_us(CLOCK_MONOTONIC) < start_mono + run_us) {
         int64_t now = now_us(CLOCK_MONOTONIC);
         int64_t playhead = base_pts + now - start_mono;
-        int64_t wake = start_mono + RUN_US;
+        int64_t wake = start_mono + run_us;
         for (int i = 0; i < 2; i++) {
             Track *t = &tracks[i];
             if (t->failed) {
@@ -296,8 +311,8 @@ int main(int argc, char **argv)
                 buffer_event(t, empty ? "underrun" : "recovered", playhead);
             }
             if (t->eof && !t->count &&
-                t->active_until < base_pts + RUN_US - GAP_TOLERANCE_US) {
-                fprintf(stderr, "%s: ended before two seconds\n", t->name);
+                t->active_until < base_pts + run_us - GAP_TOLERANCE_US) {
+                fprintf(stderr, "%s: ended before measurement duration\n", t->name);
                 return 1;
             }
         }

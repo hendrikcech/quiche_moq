@@ -49,6 +49,8 @@ with tempfile.TemporaryDirectory() as tmp:
     elapsed = time.monotonic() - start
     assert 2 <= elapsed < 10, elapsed
     events = [json.loads(line) for line in log.read_text().splitlines()]
+    measurement = next(e for e in events if e["event"] == "measurement")
+    assert measurement["end_us"] - measurement["start_us"] == measurement["duration_us"] == 2000000
     for track in offsets:
         played = [e for e in events if e["event"] == "playout" and
                   e["track"] == track and e["outcome"] == "played"]
@@ -74,3 +76,16 @@ with tempfile.TemporaryDirectory() as tmp:
     recovered = next(e for e in video_buffers if e["reason"] == "recovered")
     assert 300000 < recovered["playhead_us"] - underrun["playhead_us"] < 600000
     print("Timestamp gap produced a bounded underrun and recovery")
+    start = time.monotonic()
+    run(sys.argv[1], str(video), str(audio), str(log), "1")
+    elapsed = time.monotonic() - start
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    measurement = next(e for e in events if e["event"] == "measurement")
+    assert measurement["end_us"] - measurement["start_us"] == measurement["duration_us"] == 1000000
+    assert 1 <= elapsed < 4, elapsed
+    for invalid in ("0", "-1", "3601", "1.5", "", "2s", "999999999999999999999"):
+        result = subprocess.run([sys.argv[1], str(video), str(audio), str(log), invalid],
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == 2, (invalid, result)
+        assert "DURATION_SECONDS must be" in result.stderr
+    print("Custom duration and invalid duration arguments verified")

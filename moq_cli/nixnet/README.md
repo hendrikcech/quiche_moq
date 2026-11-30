@@ -19,14 +19,15 @@ runs standard noq, so the relay-to-publisher hop remains single-path.
 The run fails unless FFmpeg decodes both tracks and the subscriber logs the
 requested scheduler and successful validation of the second path. That proves
 path establishment, not that both paths carried media or that one scheduler
-outperformed the other. The MPQUIC runs log to the terminal and do not write to
-`out/`. The default, `#noq`, and `#noq-local` runs do not enable multipath.
+outperformed the other. All runs store their output under `results/`, with a
+numbered directory per target. The default, `#noq`, and `#noq-local` runs do not
+enable multipath.
 
 ## Quiche measurement
 
 Run `nix run ./moq_cli/nixnet#measure` from the repository root. This uses the
 same three-node topology as the default smoke test and stores each run in a
-new `moq-measure-00`, `moq-measure-01`, etc. directory. NixNet refuses to
+new `results/moq-measure-00`, `results/moq-measure-01`, etc. directory. NixNet refuses to
 overwrite a nonempty explicitly selected run directory. It waits for the
 clocked audio/video player, stops the nodes, and then runs the pinned Python
 standard-library exporter. A failing player or exporter fails the run; keep
@@ -68,4 +69,81 @@ application and player evidence have different meanings.
 
 Run the offline fixture with `cd moq_cli/nixnet && python3 -m unittest -v
 test_export`. Re-export a retained run with `python3 moq_cli/nixnet/export.py
-moq-measure-00`; raw inputs are never modified.
+results/moq-measure-00`; raw inputs are never modified.
+
+## LEO: end-to-end versus split relay
+
+```sh
+nix run ./moq_cli/nixnet#measure-leo-direct
+nix run ./moq_cli/nixnet#measure-leo-split
+```
+
+Both targets use **one physical topology**:
+
+```text
+player (client) -- LEO -- relay node 1 (relay) -- Internet -- origin -- producer (server)
+```
+
+- LEO: 16 ms RTT (8 ms each direction), independent 0.05% packet loss
+  in each direction.
+- Internet: 16 ms RTT (8 ms each direction), no added loss.
+- Producer–origin: a local veth with no added impairment.
+- `direct`: relay node 1 only forwards IP; the player connects to the origin.
+- `split`: relay node 1 also runs a MoQ relay; the player connects to it and
+  it connects to the origin. Each segment has independent QUIC recovery.
+- In both modes the producer actively connects to and publishes to the origin.
+
+These are single-path quiche/WebTransport runs, not MPQUIC. All targets use the
+hash-pinned 1920-pixel Tears of Steel movie and its audio, looping at the end.
+The video is re-encoded as H.264 at its native resolution and frame rate;
+audio is encoded as AAC. Encoder settings, cache settings, and the 500 ms player
+startup target are the same in both modes. No bandwidth cap or variable
+delay is added. Link impairments use NixNet's declarative netem settings.
+
+Each run plays for 120 seconds and writes a fresh
+`results/moq-measure-leo-direct-00` or `results/moq-measure-leo-split-00` directory, incrementing
+the suffix on subsequent runs. Alongside the existing measurement files,
+the run retains final netem counters (`qdisc.json` per impaired
+node), and `summary.json`. The direct mode's routing-only node has no
+application trace or qlog. Smoke tests and `#measure` still play for two seconds.
+
+Compare retained runs, or regenerate summaries:
+
+```sh
+python3 moq_cli/nixnet/summary.py results/moq-measure-leo-direct-00 results/moq-measure-leo-split-00
+```
+
+The command writes each run's `summary.json` and prints a JSON array. It reports
+audio and video separately: played frames, late drops, source/playout join
+coverage and statuses, encoder-to-play and encoder-to-decoded-ready latency,
+signed/absolute playout jitter, and underrun count/duration. Percentiles use
+linear interpolation at `(n - 1) * p`; times are microseconds. The latency
+outlier fraction uses uniquely joined played frames whose latency exceeds
+that run/track's median by more than its median frame duration.
+Compare absolute latency too:
+a uniformly slower run need not have more relative outliers.
+
+Missing joins, pre-subscription packets, and trailing packets beyond the
+measurement horizon are reported separately, **not counted as network
+losses**. Readiness latency includes joined late drops; play latency does not.
+Underruns are clipped to the player's explicit measurement horizon. Startup
+time is excluded from underruns, but latency distributions include played
+startup frames. The unchanged 500 ms buffer and MP4 fragmentation can mask
+network differences, so compare readiness as well as actual playout.
+Repeat alternating modes before attributing differences to relaying rather
+than random loss or startup timing.
+
+**Long-run limitation:** the existing fMP4 output writer scales and accumulates
+timestamps according to its cached-object backlog. The roughly one-second source
+fragments can trigger catch-up scaling even on a healthy link, compressing the
+output media clock relative to live production. The fixed-clock player then
+reports progressively late frames. These are real application deadline misses,
+not inferred packet losses. If this happens, played-only latency and jitter
+have survivor bias, and changing relay placement also changes the pacing input.
+Do not interpret that comparison as an isolated QUIC recovery experiment.
+These targets deliberately preserve the application's current behavior.
+
+Offline checks: `python3 -m unittest -v test_export test_summary` from this
+directory. `test-measure-player.py /path/to/measure-player` additionally checks
+FIFO playback, packet offsets, gaps, default/custom duration, and invalid
+duration arguments; it requires `ffmpeg` and `ffprobe` on `PATH`.
