@@ -71,6 +71,13 @@ class ExportTest(unittest.TestCase):
             apps = {"server": ingests, "client": [], "relay": [], "relay2": []}
             apps["client"].append(dict(event="subscription", state="accepted", track=track,
                                        start_group_id=1, start_object_id=7))
+            probe = dict(track="game--input", group_id=0, object_id=0)
+            apps["client"].extend([
+                dict(probe, event="line_ingested", accepted=True, observed_us=1010, monotonic_us=10),
+                dict(probe, event="datagram_send", outcome="submitted", observed_us=1020, monotonic_us=20),
+                dict(probe, event="datagram_send", group_id=1, outcome="dropped", monotonic_us=21),
+            ])
+            apps["server"].append(dict(probe, event="datagram_received", observed_us=1030, monotonic_us=30))
             apps["relay"].extend([
                 dict(event="subscription", observed_us=1767323045125000),
                 dict(event="buffer", observed_us=900),
@@ -128,6 +135,13 @@ class ExportTest(unittest.TestCase):
                 rows = list(csv.DictReader(f))
             times = [int(r["observed_us"]) if r["observed_us"] else float("inf") for r in rows]
             self.assertEqual(times, sorted(times))
+            probes = [r for r in rows if r["track"] == "game--input"]
+            self.assertEqual([(r["node"], r["event"], r["observed_us"], r["monotonic_us"],
+                               r["accepted"], r["outcome"]) for r in probes],
+                             [("client", "line_ingested", "1010", "10", "True", ""),
+                              ("client", "datagram_send", "1020", "20", "", "submitted"),
+                              ("server", "datagram_received", "1030", "30", "", ""),
+                              ("client", "datagram_send", "", "21", "", "dropped")])
             between = next(i for i, r in enumerate(rows) if r["node"] == "relay" and r["source"] == "app")
             self.assertEqual([r["source"] for r in rows[between - 1:between + 2]], ["qlog", "app", "qlog"])
             with (root / "buffers.csv").open() as f:

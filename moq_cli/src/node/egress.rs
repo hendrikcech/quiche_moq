@@ -60,10 +60,10 @@ pub(super) fn forward_local_tracks(
         while word != 0 {
             let priority = (word_idx as u8) * 64 + word.trailing_zeros() as u8;
             word &= word - 1;
-            for track in tracks.values_mut() {
+            for (nt, track) in &mut *tracks {
                 let LocalTrack { cache, aliases, .. } = track;
                 for als in aliases.iter_mut().filter(|a| a.priority == priority) {
-                    progress |= forward_local_alias(cache, als, conns);
+                    progress |= forward_local_alias(nt, cache, als, conns);
                 }
             }
         }
@@ -73,6 +73,7 @@ pub(super) fn forward_local_tracks(
 
 /// One subscriber alias's egress: pending resets, then objects.
 pub(super) fn forward_local_alias(
+    nt: &NamespaceTrackname,
     cache: &PackedObjectCache,
     als: &mut LocalAliasState,
     conns: &mut Connections<'_>,
@@ -91,7 +92,7 @@ pub(super) fn forward_local_alias(
         cache_to_moq::drain_resets(&mut als.state, &mut moq, als.alias);
         return false;
     }
-    let progress = cache_to_moq::forward(cache, &mut als.state, &mut moq, als.alias, "local");
+    let progress = cache_to_moq::forward(cache, &mut als.state, &mut moq, als.alias, nt);
     if als.publish_done.is_none() && als.state.range_delivered(cache) {
         als.publish_done = Some(PublishDoneStatus::SubscriptionEnded);
     }

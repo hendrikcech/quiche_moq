@@ -213,7 +213,8 @@ def export(root):
         for event in events:
             if event.get("event") == "buffer":
                 buffers.append(dict(event, node=node, source="app"))
-            elif event.get("event") in ("cache_ready", "cache_rejected", "subscription"):
+            elif event.get("event") in ("cache_ready", "cache_rejected", "subscription",
+                                        "line_ingested", "datagram_send", "datagram_received"):
                 transport.append(dict(event, node=node, source="app"))
     for event in player:
         if event.get("event") == "buffer":
@@ -287,9 +288,9 @@ def export(root):
           "latency_us", "playout_lateness_us", "played_interval_us", "jitter_us", "status"], frames)
     transport.sort(key=observed_time)
     buffers.sort(key=observed_time)
-    write(root / "transport.csv", ["source", "node", "peer", "event", "observed_us", "qlog_time", "qlog_file",
+    write(root / "transport.csv", ["source", "node", "peer", "event", "observed_us", "monotonic_us", "qlog_time", "qlog_file",
           "local_cid", "peer_cid", "hop_id", "direction", "track", "track_alias", "stream_id", "group_id", "subgroup_id",
-          "object_id", "object_payload_length", "object_status", "outcome", "reason", "state",
+           "object_id", "object_payload_length", "object_status", "outcome", "accepted", "reason", "state",
           "request_id", "start_group_id", "start_object_id"], transport)
     write(root / "buffers.csv", ["source", "node", "event", "track", "observed_us", "stage", "reason",
           "ready_count", "pacing_backlog_objects", "pacing_factor", "playhead_us", "contiguous_ready_us",

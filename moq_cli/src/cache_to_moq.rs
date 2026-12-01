@@ -204,7 +204,7 @@ pub(crate) fn drain_resets(state: &mut CacheToMoq, moq: &mut MoqHandle, alias: T
 
 /// One forwarding round for `state` against `cache`: reset flagged evictions,
 /// drain payload for headers already sent, send headers for new cached
-/// objects. Returns whether anything happened. `label` is for log messages.
+/// objects. Returns whether anything happened.
 ///
 /// Several objects can be in flight at once — independent Subgroups have no
 /// ordering in MoQT; `send_obj_hdr`/`send_obj_pld` (by `Location`, not
@@ -322,7 +322,15 @@ pub(crate) fn forward(
             // e.g. relayed from a fetch stream, sent once whole
             if obj.state() != ObjectState::Completed { needs_retry = true; continue; }
             let object = OutgoingDatagram { location: loc, publisher_priority, end_of_group, status, properties, received_at: Some(received_at.into()), payload: obj.readable_from(0) };
-            match moq.session.send_datagram_obj(alias, object, &mut moq.t) {
+            let sent = moq.session.send_datagram_obj(alias, object, &mut moq.t);
+            crate::metrics::emit(|| serde_json::json!({
+                "event": "datagram_send", "track": label.to_string(),
+                "group_id": loc.group, "object_id": loc.object,
+                "outcome": if sent.is_ok() { "submitted" } else { "dropped" },
+                "reason": sent.as_ref().err().map(|e| format!("{e:?}")),
+                "monotonic_us": crate::metrics::monotonic_us()
+            }));
+            match sent {
                 Ok(()) => {}
                 // draft-ietf-moq-transport-18 §11.3: a datagram that doesn't fit is dropped
                 Err(e @ (moq_core::Error::Done | moq_core::Error::ObjectExpired | moq_core::Error::ObjectFiltered)) => debug!("{label} datagram at {loc:?} dropped: {e:?}"),

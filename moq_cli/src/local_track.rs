@@ -207,7 +207,7 @@ impl LocalTrack {
         (loc, true)
     }
 
-    pub(crate) fn push_line(&mut self, payload: &[u8], embed_timestamp: bool) {
+    pub(crate) fn push_line(&mut self, payload: &[u8], embed_timestamp: bool) -> (Location, bool) {
         let loc = Location { group: self.group_id, object: 0 };
         let properties = if embed_timestamp {
             let mut props = LocProperties::new();
@@ -217,11 +217,16 @@ impl LocalTrack {
             Default::default()
         };
         // Every line is its own single-object Group/Subgroup.
-        if !self.push_object(loc, true, properties, payload) {
+        let accepted = self.push_object(loc, true, properties, payload);
+        if !accepted {
             warn!("cache full, dropping line object at {:?}", loc);
-            return;
+            // A dropped datagram leaves a gap so later lines keep their sequence.
+            if !self.datagram {
+                return (loc, false);
+            }
         }
         self.group_id += 1;
+        (loc, accepted)
     }
 
     /// Begins a new cached object at `loc` and writes `payload` into it,
@@ -627,7 +632,14 @@ impl FileInputState {
                 while let Some(pos) = line_buf.iter().position(|&b| b == sep) {
                     let line: Vec<u8> = line_buf.drain(..pos).collect();
                     line_buf.drain(..1);
-                    if !line.is_empty() { local.push_line(&line, embed_timestamps); }
+                    if !line.is_empty() {
+                        let (loc, accepted) = local.push_line(&line, embed_timestamps);
+                        crate::metrics::emit(|| serde_json::json!({
+                            "event": "line_ingested", "track": self.track.to_string(),
+                            "group_id": loc.group, "object_id": loc.object,
+                            "accepted": accepted, "monotonic_us": crate::metrics::monotonic_us()
+                        }));
+                    }
                 }
             }
             FileInputKind::Detecting => {}
@@ -646,6 +658,14 @@ mod tests {
         assert!(!accepted);
         assert_eq!(loc, Location { group: 0, object: 0 });
         assert_eq!(track.object_id, 0);
+    }
+
+    #[test]
+    fn rejected_datagram_line_keeps_its_own_location() {
+        let mut track = LocalTrack::new(4, 2, 2, None);
+        track.datagram = true;
+        assert_eq!(track.push_line(b"too large", false), (Location { group: 0, object: 0 }, false));
+        assert_eq!(track.push_line(b"1", false), (Location { group: 1, object: 0 }, true));
     }
 
     fn props(track: &LocalTrack, group: u64, object: u64) -> Vec<LocProperty> {

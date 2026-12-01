@@ -251,6 +251,11 @@ pub(super) fn read_headers(
                 pass.progress = true;
             }
             Ok(moq_core::RecvObjHdr::Datagram { location, publisher_priority, end_of_group, status, properties, payload }) => {
+                crate::metrics::emit(|| serde_json::json!({
+                    "event": "datagram_received", "track": into.nt.to_string(),
+                    "group_id": location.group, "object_id": location.object,
+                    "monotonic_us": crate::metrics::monotonic_us()
+                }));
                 let was_complete = !crate::metrics::enabled() || into.cache.find(location).is_some_and(|o| o.state() == moq_object_cache::ObjectState::Completed);
                 match put_datagram(into.cache, location, publisher_priority, end_of_group, status, properties, &payload) {
                     Ok(evicted) => {

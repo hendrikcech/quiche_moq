@@ -2,6 +2,7 @@
 """Run with: python3 test-measure-player.py /path/to/measure-player."""
 import json
 import os
+import runpy
 import struct
 import subprocess
 import sys
@@ -169,3 +170,80 @@ with tempfile.TemporaryDirectory() as tmp:
                                 capture_output=True, timeout=3)
         assert result.returncode == 2, (options, result)
     print("Low-latency speed-up and catch-up, live burst/stall recovery, and profile CLI verified")
+
+    synth = runpy.run_path(str(Path(__file__).with_name("synthetic-input.py")))
+    frames = synth["noise_frames"]()
+    blank = frames[0][:]
+    first_id = 0xE1020300
+    expected = {}
+    marked = root / "marked.mp4"
+    encoded_sizes = root / "marked-sizes.txt"
+    width, height, tile = (synth[k] for k in ("WIDTH", "HEIGHT", "TILE"))
+    start = time.monotonic()
+    cmd = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "gray",
+           "-video_size", f"{width}x{height}", "-framerate", "60", "-i", "-",
+           "-c:v", "libx264", "-b:v", "6M", "-maxrate", "8M", "-bufsize", "2M",
+           "-preset", "ultrafast", "-tune", "zerolatency", "-g", "60", "-sc_threshold", "0",
+           "-bf", "0", "-pix_fmt", "yuv420p", "-threads", "2", "-x264-params", "annexb=0",
+           "-stats_enc_post", str(encoded_sizes), "-stats_enc_post_fmt", "{size}", "-movflags",
+           "empty_moov+default_base_moof+frag_every_frame", str(marked)]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+        for i in range(180):
+            frame = frames[i % len(frames)]
+            probe_id = 0xF1020200 + (i - 1) // 6 if i else 0
+            synth["draw_marker"](frame, first_id + i, probe_id)
+            if i == 8:
+                # Flip one checksum tile while leaving the magic and both IDs intact.
+                for y in range(8 * tile, 9 * tile):
+                    left = y * width + 16 * tile
+                    frame[left:left + tile] = bytes([251 - frame[left]]) * tile
+            elif i == 10:
+                frame = blank
+            else:
+                expected[i] = (first_id + i, probe_id)
+            encoder.stdin.write(frame)
+        encoder.stdin.close()
+        assert encoder.wait(timeout=10) == 0
+    encode_time = time.monotonic() - start
+    video_frames = json.loads(run("ffprobe", "-v", "error", "-show_frames", "-show_entries",
+                                  "frame=key_frame,pict_type,pkt_size", "-of", "json",
+                                  str(marked)).stdout)["frames"]
+    assert len(video_frames) == 180
+    assert [int(f["pkt_size"]) for f in video_frames] == [int(n) for n in encoded_sizes.read_text().splitlines()]
+    assert all(f["pict_type"] in ("I", "P") for f in video_frames)
+    assert [i for i, f in enumerate(video_frames) if f["key_frame"]] == [0, 60, 120]
+    mbps = sum(int(f["pkt_size"]) for f in video_frames) * 8 / 3e6
+    assert 5.4 < mbps < 6.6, mbps
+
+    def check_markers(events):
+        indices = set()
+        for e in events:
+            if e["event"] != "playout":
+                continue
+            i = round(e["media_pts_us"] * 60 / 1e6)
+            indices.add(i)
+            if i in expected:
+                assert (e["frame_id"], e["probe_id"]) == expected[i], e
+                assert ("played_mono_us" in e) == (e["outcome"] == "played"), e
+            else:
+                assert not {"frame_id", "probe_id", "played_mono_us"} & e.keys(), e
+        return indices
+
+    mono_start = time.monotonic_ns() // 1000
+    run(sys.argv[1], "--probe-marker", str(marked), str(log), "1")
+    mono_end = time.monotonic_ns() // 1000
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert set(range(55)) <= check_markers(events)
+    played = [e for e in events if "played_mono_us" in e]
+    assert played and all(mono_start <= e["played_mono_us"] <= mono_end for e in played)
+    assert len({e["played_us"] - e["played_mono_us"] for e in played}) == 1
+
+    data = marked.read_bytes()
+    live_marked = replay(["--profile", "live", "--probe-marker"], data, [(0, len(data), 0)], 1)
+    check_markers(live_marked)
+    assert any(e.get("outcome") == "catchup_drop" and "frame_id" in e for e in live_marked)
+    run(sys.argv[1], str(marked), str(log), "1")
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert all(not {"frame_id", "probe_id", "played_mono_us"} & e.keys() for e in events)
+    print(f"H.264 marker round trip (played, dropped, bad checksum, opt-in) verified; "
+          f"720p60 at {mbps:.2f} Mb/s, {3 / encode_time:.2f}x real-time encode")

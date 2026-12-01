@@ -71,8 +71,8 @@ application and player evidence have different meanings.
 ### Playback profiles
 
 ```sh
-nix run ./moq_cli/nixnet#measure-leo-direct -- --profile low-latency --target-ms 500
-nix run ./moq_cli/nixnet#measure-leo-split -- --profile live
+nix run ./moq_cli/nixnet#measure-direct -- --profile low-latency --target-ms 500
+nix run ./moq_cli/nixnet#measure-split -- --profile live
 ```
 
 - **`fixed` (default):** wait for 500 ms of contiguous decoded video, then
@@ -103,11 +103,11 @@ For offline checks and re-export, use Python and zstd from `nix develop
 a retained run with `python3 moq_cli/nixnet/export.py
 moq_cli/nixnet/results/moq-measure-00`; raw inputs are never modified.
 
-## LEO: end-to-end versus split relay
+## Direct versus split relay
 
 ```sh
-nix run ./moq_cli/nixnet#measure-leo-direct
-nix run ./moq_cli/nixnet#measure-leo-split
+nix run ./moq_cli/nixnet#measure-direct
+nix run ./moq_cli/nixnet#measure-split
 ```
 
 Both targets use **one physical topology**:
@@ -125,7 +125,7 @@ player (client) -- LEO -- relay node 1 (relay) -- Internet -- origin -- producer
   it connects to the origin. Each segment has independent QUIC recovery.
 - In both modes the producer actively connects to and publishes to the origin.
 
-These are single-path quiche/WebTransport runs, not MPQUIC. All targets use the
+These are single-path quiche/WebTransport runs, not MPQUIC. These two targets use the
 hash-pinned 1920-pixel Tears of Steel movie, looping at the end. The producer
 publishes only video, re-encoded as H.264 at its native resolution and frame
 rate, with a maximum keyframe interval of 20 frames and no B-frames.
@@ -134,8 +134,8 @@ Encoder and cache settings are the same in both modes. Choose the same
 playback profile and target when comparing them. No bandwidth cap or variable
 delay is added. Link impairments use NixNet's declarative netem settings.
 
-Each LEO run plays for 10 seconds and writes a fresh `moq-measure-leo-direct-00`
-or `moq-measure-leo-split-00` directory under `moq_cli/nixnet/results/`,
+Each run plays for 10 seconds and writes a fresh `moq-measure-direct-00`
+or `moq-measure-split-00` directory under `moq_cli/nixnet/results/`,
 incrementing the suffix on subsequent runs. The run also writes `summary.json`.
 The direct mode's routing-only node has no application trace or qlog.
 Smoke tests and `#measure` still play for two seconds.
@@ -144,14 +144,16 @@ Compare retained runs, or regenerate summaries:
 
 ```sh
 python3 moq_cli/nixnet/summary.py \
-  moq_cli/nixnet/results/moq-measure-leo-direct-00 \
-  moq_cli/nixnet/results/moq-measure-leo-split-00
+  moq_cli/nixnet/results/moq-measure-direct-00 \
+  moq_cli/nixnet/results/moq-measure-split-00
 ```
 
 The command writes each run's `summary.json` and prints a JSON array. For video,
 it reports played frames, late drops, catch-up drops, source/playout join
 coverage and statuses, encoder-to-play and encoder-to-decoded-ready latency,
-signed/absolute playout jitter, and underrun count/duration. Percentiles use
+signed/absolute playout jitter, underrun count/duration, and encoded video
+bitrate. Bitrate uses source packet bytes and encoder media time, not just
+packets that reached the player. It excludes MP4, MoQ, and QUIC overhead. Percentiles use
 linear interpolation at `(n - 1) * p`; times are microseconds. The latency
 outlier fraction uses uniquely joined played frames whose latency exceeds
 that run/track's median by more than its median frame duration.
@@ -174,7 +176,47 @@ The MoQ fMP4 writer preserves source timestamps by default. Its opt-in
 without changing byte emission timing. Leave it off for transport comparisons
 and for the adaptive profiles, which adjust playout without rewriting media.
 
-Offline checks: `python3 -m unittest -v test_export test_summary` from this
-directory. `test-measure-player.py /path/to/measure-player` additionally checks
-FIFO playback, packet offsets, gaps, CLI validation, and adaptive profile
-recovery from bursty delivery; it requires `ffmpeg` and `ffprobe` on `PATH`.
+### Synthetic duplex workload
+
+```sh
+nix run ./moq_cli/nixnet#measure-duplex-direct
+nix run ./moq_cli/nixnet#measure-duplex-split
+```
+
+These runs use the same physical links and impairments as `measure-direct`
+and `measure-split`, with one bidirectional MoQ session per hop. The client
+publishes `game--input` in object datagrams and subscribes to `tos--video`
+on the same connection. The producer does the reverse. Relays announce
+both namespaces; `#upstream` is not used on the duplex links because it
+rejects inbound `SUBSCRIBE` requests.
+
+The client sends one small probe per ID on a seeded 80–120 ms schedule,
+independent of video frame timing. It starts after playback and the
+reverse subscription are ready and stops before the player finishes.
+There are no retries or physical controller events.
+[Moonlight's input code](https://github.com/moonlight-stream/moonlight-common-c/blob/master/src/InputStream.c)
+is a reference for full-state controller reports and coalescing; this benchmark
+does not reproduce Moonlight's cadence, controller semantics, or reliability.
+
+The server generates seeded noise at 1280×720 and 60 fps, with a clean patch
+for a pixel marker holding the frame ID, latest applied probe ID, and a
+checksum. FFmpeg encodes H.264 targeting 6 Mb/s with a closed one-second GOP
+and no B-frames. The actual bitrate depends on the encoder; check the reported
+bitrate, frame sizes, and missed renderer ticks before comparing runs. The
+traffic is repeatable synthetic load, not a representative game-video trace.
+
+The primary measurement is successful client MoQ datagram submission to
+server MoQ receipt, **before** cache insertion or FIFO output. The benchmark
+verifies that both processes share a monotonic clock and reports how many
+probes arrived within 50 ms of submission. The separate
+probe-to-playout metric uses the first headlessly played frame bearing that
+exact probe ID (`live` is the default profile). A received probe can be
+superseded before rendering, or its marked frames may never be played;
+neither is an uplink loss. A probe absent at run end is not proof of a
+specific packet loss.
+
+Offline checks: `python3 -m unittest -v test_export test_summary` and
+`python3 test-synthetic-input.py` from this directory.
+`test-measure-player.py /path/to/measure-player` additionally checks
+FIFO playback, packet offsets, adaptive profiles, and marker decoding after
+H.264 encoding; it requires `ffmpeg` and `ffprobe` on `PATH`.

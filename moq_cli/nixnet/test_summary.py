@@ -9,6 +9,13 @@ from pathlib import Path
 from summary import distribution, percentile, summarize, underruns
 
 
+def write_rows(path, rows):
+    with path.open("w", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def fixture(root, drop="late_drop"):
     rows, events = [], []
     events.append(dict(event="buffer", track="video", observed_us=10,
@@ -33,10 +40,7 @@ def fixture(root, drop="late_drop"):
     (root / "client").mkdir()
     (root / "client/player.jsonl").write_text(
         "".join(json.dumps(event) + "\n" for event in events))
-    with (root / "frames.csv").open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    write_rows(root / "frames.csv", rows)
 
 
 class SummaryTest(unittest.TestCase):
@@ -51,9 +55,13 @@ class SummaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture(root)
-            tracks = summarize(root)["tracks"]
+            result = summarize(root)
+            self.assertNotIn("synthetic_duplex", result)
+            self.assertFalse((root / "probes.csv").exists())
+            tracks = result["tracks"]
         self.assertEqual(set(tracks), {"video"})
         video = tracks["video"]
+        self.assertNotIn("source_bitrate", video)
         self.assertEqual(video["played_frames"], 6)
         self.assertEqual(video["late_drop"], 1)
         self.assertEqual(video["encoder_to_play_us"]["count"], 5)
@@ -70,6 +78,117 @@ class SummaryTest(unittest.TestCase):
         self.assertNotIn("network_drops", video)
         self.assertEqual(video["playout_jitter_us"]["median"], -3)
         self.assertEqual(video["absolute_playout_jitter_us"]["median"], 3)
+
+    def test_source_bitrate_uses_all_encoder_samples_and_only_source_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root)
+            path = root / "frames.csv"
+            with path.open() as source:
+                rows = list(csv.DictReader(source))
+            rows = rows[:3] + rows[5:8]
+            for i, row in enumerate(rows):
+                row.update(dts=-5 + 4 * i, timebase_num=2 if i == 3 else 1,
+                           timebase_den=20 if i == 3 else 10, payload_bytes=(i + 1) * 100,
+                           source_keyframe=i in (0, 5), duration_us=900_000 if i < 3 else "")
+            write_rows(path, rows)
+            video = summarize(root)["tracks"]["video"]
+            self.assertEqual(video["join_coverage"]["joined_playout"], 3)
+            self.assertEqual(video["source_bitrate"], dict(
+                media_duration_seconds=2.4, mean_bits_per_second=7000,
+                full_second_buckets_bits_per_second=[4800, 7200]))
+            self.assertEqual(video["source_frame_size_bytes"]["count"], 6)
+            self.assertEqual(video["source_frame_size_bytes"]["median"], 350)
+            self.assertEqual(video["source_keyframe_size_bytes"]["count"], 2)
+            self.assertEqual(video["source_keyframe_size_bytes"]["median"], 350)
+            rows[-1]["timebase_den"] = ""
+            write_rows(path, rows)
+            video = summarize(root)["tracks"]["video"]
+            self.assertIsNone(video["source_bitrate"]["mean_bits_per_second"])
+            self.assertEqual(video["source_bitrate"]["full_second_buckets_bits_per_second"], [])
+            self.assertEqual(video["source_frame_size_bytes"]["count"], 6)
+
+    def test_duplex_uses_submission_deadline_and_render_matched_playout(self):
+        def append(path, events):
+            with path.open("a") as output:
+                output.writelines(json.dumps(event) + "\n" for event in events)
+
+        def app(event, group, offset, **fields):
+            return dict(dict(event=event, track="game--input", group_id=group, object_id=0,
+                             monotonic_us=100_000 + offset), **fields)
+
+        def render(frame, probe, offset, missed=0):
+            return dict(frame_id=frame, probe_id=probe, rendered_mono_us=100_000 + offset, missed_ticks=missed)
+
+        def play(frame, probe, offset, outcome="played"):
+            return dict(event="playout", track="video", outcome=outcome, frame_id=frame, probe_id=probe,
+                        played_mono_us=100_000 + offset, played_us=500_000 + offset)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root)
+            (root / "server").mkdir()
+            append(root / "client/probes.jsonl", [
+                dict(probe_id=i + 1, group_id=i, generated_mono_us=100_000) for i in range(10)])
+            append(root / "client/app.jsonl", [
+                *[app("line_ingested", i, 0, accepted=i != 4) for i in (0, 1, 2, 3, 4, 5, 7, 8, 9)],
+                *[app("datagram_send", i, 10_000 if i in (0, 2, 7) else 0, outcome="submitted")
+                  for i in (0, 1, 2, 3, 7, 9)],
+                app("datagram_send", 8, 0, outcome="submitted", monotonic_us=None),
+                app("datagram_send", 5, 0, outcome="dropped")])
+            append(root / "server/app.jsonl", [
+                app("datagram_received", 0, 70_000),
+                app("datagram_received", 0, 60_000),
+                app("datagram_received", 1, 100, object_id=1),
+                app("datagram_received", 1, 200, track="other--input"),
+                app("datagram_received", 2, 60_001),
+                app("datagram_received", 3, 0),
+                app("datagram_received", 7, 5_000),
+                app("datagram_received", 8, 20_000),
+                app("datagram_received", 9, 0, monotonic_us=None)])
+            append(root / "server/render.jsonl", [
+                render(1, 0, -100, missed=2), render(33, 1, 73_000), render(32, 1, 67_000, missed=3),
+                render(30, 1, 60_000), render(40, 4, 70_000), render(80, 8, -1)])
+            append(root / "client/player.jsonl", [
+                play(1, 0, 0), play(33, 1, 75_000), play(32, 1, 72_000), play(32, 1, 70_000),
+                play(40, 1, 66_000), play(30, 1, 65_000, "catchup_drop"),
+                play(40, 4, 80_000, "late_drop"), play(None, 4, 85_000), play(999, 4, 87_000),
+                play(80, 8, -1)])
+            duplex = summarize(root)["synthetic_duplex"]
+            with (root / "probes.csv").open() as source:
+                rows = list(csv.DictReader(source))
+        counts = dict(generated=10, admitted=8, submitted=7, received=6, received_on_time=2,
+                      received_late=1, received_timing_unknown=3, local_unsent=3,
+                      submitted_not_received_by_run_end=1, rendered=3, received_not_rendered=3,
+                      played=2, rendered_not_played=1, on_time_deadline_us=50_000,
+                      renderer_missed_ticks=5)
+        self.assertEqual({key: duplex[key] for key in counts}, counts)
+        self.assertEqual(duplex["played_markers"], dict(matched=5, invalid=7, unmatched=2))
+        self.assertEqual(duplex["submitted_on_time_fraction"], 2 / 7)
+        self.assertEqual(duplex["generation_to_first_receive_us"], distribution([60_000, 60_001, 0, 5_000, 20_000]))
+        self.assertEqual(duplex["submission_to_first_receive_us"], distribution([50_000, 50_001, 0]))
+        self.assertEqual(duplex["generation_to_first_play_us"], distribution([70_000]))
+        self.assertEqual([row["probe_id"] for row in rows], list(map(str, range(1, 11))))
+        self.assertEqual(rows[0]["generation_to_first_receive_us"], "60000")
+        self.assertEqual(rows[0]["submission_to_first_receive_us"], "50000")
+        self.assertEqual(rows[0]["received_on_time"], "True")
+        self.assertEqual(rows[0]["first_rendered_frame_id"], "30")
+        self.assertEqual(rows[0]["first_played_frame_id"], "32")
+        self.assertEqual(rows[0]["play_latency_us"], "70000")
+        self.assertEqual(rows[1]["first_received_mono_us"], "")
+        self.assertEqual(rows[2]["received_on_time"], "False")
+        self.assertEqual(rows[2]["first_rendered_mono_us"], "")
+        self.assertEqual(rows[4]["admitted"], "False")
+        self.assertEqual(rows[5]["send_outcome"], "dropped")
+        self.assertEqual(rows[6]["admitted"], "")
+        self.assertEqual(rows[7]["generation_to_first_receive_us"], "5000")
+        self.assertEqual(rows[7]["play_latency_us"], "")
+        self.assertEqual(rows[8]["generation_to_first_receive_us"], "20000")
+        for row in rows[7:]:
+            self.assertEqual(row["received_on_time"], "")
+            self.assertEqual(row["submission_to_first_receive_us"], "")
+        self.assertEqual(rows[9]["received"], "True")
+        self.assertEqual(rows[9]["first_received_mono_us"], "")
 
     def test_underrun_transitions_and_horizon_clipping(self):
         def event(time, state):

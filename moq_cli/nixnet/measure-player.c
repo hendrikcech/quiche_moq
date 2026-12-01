@@ -12,7 +12,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/buffer.h>
+#include <libavutil/crc.h>
 #include <libavutil/error.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
 
 #define CAPACITY 256
@@ -25,9 +27,11 @@ enum Profile { FIXED, LOW_LATENCY, LIVE };
 static const char *const profiles[] = { "fixed", "low-latency", "live" };
 static enum Profile profile;
 static int target_us = DEFAULT_TARGET_US;
+static int read_probe_marker;
 
 typedef struct {
     int64_t pts, duration, offset, ready;
+    uint32_t frame_id, probe_id;
 } Unit;
 
 typedef struct {
@@ -124,6 +128,35 @@ static void enqueue(Track *t, Unit unit)
     pthread_mutex_unlock(&mutex);
 }
 
+static void probe_marker(const AVFrame *frame, Unit *u)
+{
+    /* synthetic-input.py: a 16x8 grid of 16px tiles with a one-tile inset. */
+    enum { TILE = 16, COLS = 16, ROWS = 8 };
+    if (frame->format != AV_PIX_FMT_YUV420P ||
+        frame->width < (COLS + 1) * TILE || frame->height < (ROWS + 1) * TILE)
+        return;
+    uint8_t bytes[ROWS * COLS / 8] = {0};
+    for (int row = 0; row < ROWS; row++) {
+        for (int col = 0; col < COLS; col++) {
+            const uint8_t *center = frame->data[0] +
+                ((row + 1) * TILE + 6) * frame->linesize[0] + (col + 1) * TILE + 6;
+            int sum = 0;
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                    sum += center[y * frame->linesize[0] + x];
+            if (sum > 80 * 16 && sum < 176 * 16)
+                return;
+            bytes[row * (COLS / 8) + col / 8] |= (sum >= 176 * 16) << (7 - col % 8);
+        }
+    }
+    if (memcmp(bytes, "MOQ1", 4) ||
+        (av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), UINT32_MAX, bytes, 12) ^ UINT32_MAX)
+            != AV_RB32(bytes + 12))
+        return;
+    u->frame_id = AV_RB32(bytes + 4);
+    u->probe_id = AV_RB32(bytes + 8);
+}
+
 static int receive_frames(Track *t, AVCodecContext *codec, AVStream *stream,
                           AVFrame *frame)
 {
@@ -135,7 +168,7 @@ static int receive_frames(Track *t, AVCodecContext *codec, AVStream *stream,
             av_frame_unref(frame);
             return -1;
         }
-        Unit u;
+        Unit u = {0};
         u.pts = av_rescale_q(frame->best_effort_timestamp, stream->time_base, AV_TIME_BASE_Q);
         u.duration = av_rescale_q(frame->duration, stream->time_base, AV_TIME_BASE_Q);
         AVRational rate = stream->r_frame_rate.num > 0 ? stream->r_frame_rate
@@ -153,6 +186,8 @@ static int receive_frames(Track *t, AVCodecContext *codec, AVStream *stream,
         }
         memcpy(&u.offset, frame->opaque_ref->data, sizeof(u.offset));
         u.ready = wall_us();
+        if (read_probe_marker)
+            probe_marker(frame, &u);
         av_frame_unref(frame);
         enqueue(t, u);
     }
@@ -237,8 +272,12 @@ static void consume(Track *t, int64_t now, int64_t due, const char *drop)
             ",\"media_pts_us\":%" PRId64 ",\"duration_us\":%" PRId64
             ",\"outcome\":\"%s\"", now + wall_offset, u.offset, u.ready,
             due + wall_offset, u.pts, u.duration, drop ? drop : "played");
+    if (u.frame_id)
+        fprintf(output, ",\"frame_id\":%" PRIu32 ",\"probe_id\":%" PRIu32, u.frame_id, u.probe_id);
     if (!drop) {
         fprintf(output, ",\"played_us\":%" PRId64, now + wall_offset);
+        if (u.frame_id)
+            fprintf(output, ",\"played_mono_us\":%" PRId64, now);
         t->played++;
         if (u.pts + u.duration > t->active_until)
             t->active_until = u.pts + u.duration;
@@ -300,11 +339,13 @@ int main(int argc, char **argv)
     static const struct option options[] = {
         { "profile", required_argument, NULL, 'p' },
         { "target-ms", required_argument, NULL, 't' },
+        { "probe-marker", no_argument, NULL, 'm' },
         { "help", no_argument, NULL, 'h' },
         { 0 }
     };
     const char *usage = "usage: measure-player [--profile fixed|low-latency|live]"
-                        " [--target-ms 1..1999] VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n";
+                        " [--target-ms 1..1999] [--probe-marker]"
+                        " VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n";
     int opt, custom_target = 0;
     while ((opt = getopt_long(argc, argv, "+", options, NULL)) != -1) {
         if (opt == 'h') {
@@ -328,6 +369,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "--target-ms must be an integer between 1 and 1999\n");
                 return 2;
             }
+        } else if (opt == 'm') {
+            read_probe_marker = 1;
         } else {
             fputs(usage, stderr);
             return 2;

@@ -3,7 +3,8 @@
 Paths are relative to one directory under `results/`. `server` is the video
 producer, `client` is the subscriber and headless player, and `relay` and
 `origin` are forwarding nodes when present. A routing-only node has no MoQ
-trace. In this video-only testbed the track is `tos--video`.
+trace. The video track is `tos--video`; the synthetic duplex runs also carry
+`game--input` in the reverse direction.
 
 Wall-clock timestamps are Unix microseconds unless noted. Media timestamps,
 durations, latency, and jitter in `_us` fields are microseconds, not Unix
@@ -99,15 +100,16 @@ Missing joins and drops are not counts of lost network packets.
 
 ## `transport.csv`
 
-One row per selected MoQT qlog event or application cache/subscription
+One row per selected MoQT qlog event or application cache/subscription/datagram
 event, sorted globally by `observed_us` with untimestamped rows last.
 
 | Field | Measurement |
 | --- | --- |
 | `source`, `node` | `qlog` or `app`, and the node directory where the record was logged. |
 | `peer` | Opposite node if exactly one reciprocal qlog is matched by its connection IDs. |
-| `event` | Qlog event name (see [qlogs](#qlogs)) or application `cache_ready`, `cache_rejected`, or `subscription` (see [app.jsonl](#nodeappjsonl)). |
+| `event` | Qlog event name (see [qlogs](#qlogs)) or application `cache_ready`, `cache_rejected`, `subscription`, `line_ingested`, `datagram_send`, or `datagram_received` (see [app.jsonl](#nodeappjsonl)). |
 | `observed_us` | App metric emission time or qlog UTC reference plus relative event time, truncated to integer Unix microseconds. Blank when the qlog reference or event time is missing. |
+| `monotonic_us` | App metric emission on `CLOCK_MONOTONIC`, for line ingest and datagram events. Comparable across nodes only when they share the clock. |
 | `qlog_time`, `qlog_file` | Original relative qlog time in milliseconds and the input file's basename, including `.zst` when archived. |
 | `local_cid`, `peer_cid` | Local and remote QUIC connection IDs from the connection's correlation event. |
 | `hop_id` | Reciprocal connection's ID pair, sorted and joined with `\|`; blank without a unique peer. |
@@ -118,14 +120,14 @@ event, sorted globally by `observed_us` with untimestamped rows last.
 | `group_id`, `subgroup_id`, `object_id` | MoQT location fields. Qlog object rows inherit subgroup-header context; when the wire leaves the subgroup ID implicit, the first object ID fills it in if observed. App cache rows give group and object IDs only. |
 | `object_payload_length` | Payload length in bytes declared in a MoQT object header; not QUIC bytes transferred. |
 | `object_status` | Numeric MoQT status code carried by an object header without a payload. |
-| `outcome` | Not populated by the current transport events. |
-| `reason` | App cache rejection reason: `CacheFull` or `Mismatch`. |
+| `outcome`, `accepted` | Datagram send result (`submitted` or `dropped`), and line admission result, respectively. |
+| `reason` | App cache rejection (`CacheFull` or `Mismatch`) or datagram send error. |
 | `state`, `request_id` | App subscription transition and corresponding MoQT request ID, when assigned. |
 | `start_group_id`, `start_object_id` | Resolved start location recorded on app subscription acceptance. |
 
 ## `summary.json`
 
-Written from `frames.csv` and `client/player.jsonl` by the LEO targets or
+Written from `frames.csv` and `client/player.jsonl` by the direct and split targets or
 when `summary.py` is run manually. The CLI writes one object per run and
 prints those objects as a JSON array.
 
@@ -142,6 +144,8 @@ prints those objects as a JSON array.
 | `played_frames` | Raw `played` events with a presentation timestamp, whether joined or not. |
 | `late_drop`, `catchup_drop` | Raw player counts by drop outcome, whether joined or not. |
 | `source_rows`, `export_status_counts` | Number of encoder rows and the breakdown by `frames.csv` status. |
+| `source_bitrate` | Video payload bitrate before container or transport overhead. `media_duration_seconds` spans the encoder DTS range plus one median DTS interval for the last sample. `mean_bits_per_second` uses all encoder packet bytes. `full_second_buckets_bits_per_second` counts bits by DTS in each complete one-second media bucket starting at the first DTS. Player joins do not affect these values. |
+| `source_frame_size_bytes`, `source_keyframe_size_bytes` | Distributions of encoder packet sizes for all frames and for source keyframes. |
 | `join_coverage.joined_playout` | Rows with a `played` or drop outcome that agrees with a unique raw player event at an offset unique on both sides. |
 | `join_coverage.player_playout` | Number of raw player `playout` records, including drops. |
 | `join_coverage.source_fraction`, `join_coverage.player_fraction` | `joined_playout` divided by `source_rows` and by `player_playout`, respectively; `null` for a zero denominator. |
@@ -187,6 +191,9 @@ at metric emission on that node). The file's directory identifies the node.
 | `track_alias` | MoQ connection processing, on first observation of a track/alias/direction mapping for that connection. `local_cid`: local QUIC connection ID. `track_alias`: numeric MoQT alias. `direction`: `tx` for outgoing objects, `rx` for subscriptions. |
 | `cache_ready` | Receiving MoQ node, on transition to a complete cached object after a payload read or on receipt of a datagram or zero-payload object. `group_id`, `object_id`: completed location. This is separate from header parsing and packet receipt. |
 | `cache_rejected` | Receiving MoQ node, when object header or datagram insertion fails. `group_id`, `object_id`: attempted location. `reason`: `CacheFull` (no room) or `Mismatch` (conflicting object information at that location). |
+| `line_ingested` | Producer, after attempting to admit a line to the local track. Records `group_id`, `object_id`, admission (`accepted`), and `monotonic_us`. |
+| `datagram_send` | Sender, after submitting an object datagram to the transport or getting a send error. Records `group_id`, `object_id`, `outcome`, any error `reason`, and `monotonic_us`. Submission is not confirmation of wire transmission. |
+| `datagram_received` | Receiver, on reading an MoQ object datagram, before cache insertion. Records `group_id`, `object_id`, and `monotonic_us`. An older reordered object can be visible here even when it never reaches the output FIFO. |
 | `output_staged`, `fifo_written` | Client MoQ writer, after building a fragment or after finishing its FIFO write. Both carry `group_id`, `object_id`, `fragment_seq`, `payload_byte_offset`, `output_dts`, `output_timescale`, and `declared_duration_ticks` as defined in [frames.csv](#framescsv). |
 | `buffer` | Client MoQ writer's `moq_output` snapshot. Adds `stage`, `reason`, `ready_count`, `pacing_backlog_objects`, and `pacing_factor` as defined in [buffers.csv](#bufferscsv). Pacing fields are `null` when unused. |
 
@@ -200,7 +207,25 @@ sampled at process start.
 | --- | --- |
 | `measurement` | Logged at playback startup, once per run. `start_us`, `end_us`: scheduled measurement bounds; `duration_us`: configured window length. `profile`: `fixed`, `low-latency`, or `live`; `target_us`: configured startup depth (also the lag target for `low-latency`). No `track` or `observed_us` on this event. |
 | `buffer` | Snapshot of the decoded queue. `track`, `observed_us`, `stage`, `reason`, `ready_count`, `playhead_us`, `contiguous_ready_us`, `startup_target_us`, `playback_rate_pct`, `estimated_live_lag_us` (when applicable), and `underrun` are defined in [buffers.csv](#bufferscsv). |
-| `playout` | One record per frame removed from the decoded queue. `track`; `observed_us`: time of the present/drop decision. `payload_byte_offset`: demuxed packet position carried through decode. `decoded_ready_us`, `playout_due_us`, `media_pts_us`, and `duration_us` are defined in [frames.csv](#framescsv). `outcome`: `played`, `late_drop`, or `catchup_drop`. `played_us` is present only for `played` and equals the decision timestamp. |
+| `playout` | One record per frame removed from the decoded queue. `track`; `observed_us`: time of the present/drop decision. `payload_byte_offset`: demuxed packet position carried through decode. `decoded_ready_us`, `playout_due_us`, `media_pts_us`, and `duration_us` are defined in [frames.csv](#framescsv). `outcome`: `played`, `late_drop`, or `catchup_drop`. `played_us` is present only for `played` and equals the decision timestamp. With `--probe-marker`, valid decoded markers add `frame_id` and `probe_id`; valid played markers also carry `played_mono_us`. |
+
+## Synthetic duplex artifacts
+
+- `client/probes.jsonl`: `probe_id`, its zero-based `group_id`, and
+  `generated_mono_us`, sampled just before submitting the ID to the local FIFO.
+- `server/render.jsonl`: `frame_id`, latest applied `probe_id` (zero before any
+  input), `rendered_mono_us`, and the number of skipped frame ticks since the
+  previous rendered frame.
+- `probes.csv`: one row per generated probe, joining local admission, datagram
+  submission and first server receipt by MoQ object location, and render/playout
+  by exact probe ID. Missing evidence stays blank. This is emitted by `summary.py`.
+- `summary.json` → `synthetic_duplex`: counts and distributions for the probe
+  stages. Delivery is on time at or below 50 ms from successful submission to
+  first server receipt. `submitted_on_time_fraction` divides confirmed
+  on-time receipts by all submitted probes, with unknown receipt timing
+  counted separately. Probe-to-playout starts at generation and measures
+  headless presentation, not input-to-photon. No arrival recorded by the end
+  does not prove a specific datagram was lost on the wire.
 
 ## Qlogs
 

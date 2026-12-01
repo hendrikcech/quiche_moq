@@ -5,6 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static OUTPUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
+pub(crate) fn monotonic_us() -> Option<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    (unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } == 0)
+        .then(|| time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1000)
+}
+
 pub(crate) fn enabled() -> bool {
     let output = OUTPUT.get_or_init(|| {
         let path = std::env::var_os("MOQ_METRICS")?;
