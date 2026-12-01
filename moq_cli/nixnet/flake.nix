@@ -15,25 +15,33 @@
       perSystem =
         { pkgs, inputs', ... }:
         let
+          inherit (pkgs) lib;
           nixnet = inputs'.nixnet.legacyPackages;
-          runExperiment = withPlayer: experiment:
+          moqPackages = inputs'.moq.packages;
+          runExperiment =
+            withPlayer: experiment:
             let
               stock = nixnet.mkExperiment experiment;
               # shortcut: NixNet drops extra args; remove once its launcher forwards them.
-              launcher = if !withPlayer then stock else stock.overrideAttrs (old: {
-                installPhase = old.installPhase + ''
-                  substituteInPlace "$out/bin/${experiment.name}" \
-                    --replace-fail '"$0" "$_RUN_NUM" || true' '"$0" "$_RUN_NUM" "''${@:2}" || true' \
-                    --replace-fail '"$(dirname "$_SELF")/.${experiment.name}-wrapped"' \
-                      '"$(dirname "$_SELF")/.${experiment.name}-wrapped" "''${@:2}"'
-                '';
-              });
+              launcher =
+                if !withPlayer then
+                  stock
+                else
+                  stock.overrideAttrs (old: {
+                    installPhase = old.installPhase + ''
+                      substituteInPlace "$out/bin/1-cli" \
+                        --replace-fail '"$0" "$_RUN_NUM" || true' '"$0" "$_RUN_NUM" "''${@:2}" || true' \
+                        --replace-fail '/2-launch-testbed-jail"' '/2-launch-testbed-jail" "''${@:2}"'
+                      substituteInPlace "$out/bin/2-launch-testbed-jail" \
+                        --replace-fail '/3-run-testbed"' '/3-run-testbed" "$@"'
+                    '';
+                  });
             in
             pkgs.writeShellScriptBin experiment.name ''
               set -e
-              ${pkgs.lib.optionalString withPlayer ''
+              ${lib.optionalString withPlayer ''
                 if [[ "$#" == 1 && "$1" == --help ]]; then
-                  exec ${pkgs.lib.getExe player} --help
+                  exec ${lib.getExe player} --help
                 fi
                 if [[ "''${1:-}" == --* ]]; then
                   set -- "" "$@"
@@ -47,149 +55,131 @@
                 cd -P -- ./..
               done
               cd -- ./moq_cli/nixnet
-              exec ${pkgs.lib.getExe launcher} "$@"
+              exec ${lib.getExe launcher} "$@"
             '';
           tosVideoDir = pkgs.fetchzip {
             url = "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/ToS-4k-1920.mov.zip";
             hash = "sha256-d3wRk7jsJRlIKJXtslt/GlvL7esGXzKUkbIKA51WYp8=";
             stripRoot = false; # The archive contains the movie without a wrapper directory.
           };
-          config = backend: moq: scheduler: let
-            inherit (pkgs.lib) optional optionalAttrs optionalString;
-            multipath = scheduler != null;
-            name = if multipath then "moq-mpquic-${scheduler}" else "moq-${backend}";
-            edgeMoq = if multipath then "${inputs'.moq.packages.moq-cli-multipath}/bin/moq" else "moq";
-            edgeFlags = optionalString multipath " --multipath --scheduler ${scheduler}";
-          in {
-            inherit name;
-            workDir = "./results/${name}-{run}";
-            workDirEnsureEmpty = true;
-            nodePackages = with pkgs; [
-              moq
-              coreutils
-              ffmpeg-headless
-            ] ++ optional multipath pkgs.gnugrep;
-            nodes = {
-              client = {
-                networking.interfaces = {
-                  veth1.ipv4.addresses = [
-                    {
-                      address = "1.0.0.1";
-                      prefixLength = 24;
-                    }
-                  ];
-                } // optionalAttrs multipath {
-                  veth3.ipv4.addresses = [
-                    {
-                      address = "3.0.0.1";
-                      prefixLength = 24;
-                    }
-                  ];
-                };
-                scripts.main = {
-                  exec = ''
-                    mkfifo /tmp/sv.mp4
-                    ${edgeMoq} --backend ${backend} ${optionalString (backend == "noq") "--noq-insecure"}${edgeFlags} \
-                      --connect https://1.0.0.2${optionalString multipath " --bind 1.0.0.1:0 --additional-path 3.0.0.1:4443=3.0.0.2:443"} \
-                      --cache-depth 128 \
-                      --sub "tos--video#filter=next-group-start" \
-                      --out "tos--video#file=/tmp/sv.mp4"${optionalString multipath " >/tmp/moq-subscriber.log 2>&1"} &
-                    trap 'kill "$!" 2>/dev/null || true${optionalString multipath "; wait \"$!\" 2>/dev/null || true; cat /tmp/moq-subscriber.log"}' EXIT
-                    timeout 30s ffmpeg -nostdin -v error -xerror -abort_on empty_output_stream \
-                      -i /tmp/sv.mp4 -map 0:v:0 -t 2 -f null -
-                    ${optionalString multipath ''
-                      grep -Eq 'MPQUIC scheduler: ${scheduler}$' /tmp/moq-subscriber.log || {
-                        echo "Subscriber did not report scheduler ${scheduler}" >&2
-                        exit 1
-                      }
-                      grep -Eq 'MPQUIC path [^ ]+ established: 3\.0\.0\.1:[0-9]+ -> 3\.0\.0\.2:443$' /tmp/moq-subscriber.log || {
-                        echo "Subscriber did not validate the second path" >&2
-                        exit 1
-                      }
-                    ''}echo "Decoded video through the MoQ relay"
-                  '';
-                  await = true;
-                };
-              };
-              relay = {
-                networking.interfaces = {
-                  veth1.ipv4.addresses = [
-                    {
-                      address = "1.0.0.2";
-                      prefixLength = 24;
-                    }
-                  ];
-                  veth2.ipv4.addresses = [
-                    {
-                      address = "2.0.0.1";
-                      prefixLength = 24;
-                    }
-                  ];
-                } // optionalAttrs multipath {
-                  veth3.ipv4.addresses = [
-                    {
-                      address = "3.0.0.2";
-                      prefixLength = 24;
-                    }
-                  ];
-                };
-                scripts.main = {
-                  exec = ''
-                    # The subscriber waits for the relay to advertise the publisher's namespace.
-                    ${edgeMoq} --backend ${backend} ${optionalString (backend == "noq") "--noq-insecure"}${edgeFlags} \
-                      --listen 443 \
-                      --connect 'https://2.0.0.2#upstream' \
-                      --relay-namespace "tos--*" \
-                      --sub "*" \
-                      --pub "*" \
-                      --cache-max-obj 1048576 \
-                      --cache-avg-obj 65536 \
-                      --cache-depth 64
-                  '';
-                };
-              };
-              server = {
-                networking.interfaces.veth2.ipv4.addresses = [
-                  {
-                    address = "2.0.0.2";
-                    prefixLength = 24;
-                  }
-                ];
-                scripts.main = {
-                  exec = ''
-                    mkfifo /tmp/pv.mp4
-                    ffmpeg -nostdin -y -v error -xerror \
-                      -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
-                      -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1 \
-                      -movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4 &
-                    moq --backend ${backend} --listen 443 \
-                      --pub tos \
-                      --cache-depth 128 \
-                      --pub "tos--video#passive" \
-                      --in "tos--video#file=/tmp/pv.mp4"
-                  '';
-                };
-              };
-            };
-            veths = {
-              veth1 = {
-                netem.delayMs = 5;
-                a.node = "client";
-                b.node = "relay";
-              };
-              veth2 = {
-                netem.delayMs = 5;
-                a.node = "relay";
-                b.node = "server";
-              };
-            } // optionalAttrs multipath {
-              veth3 = {
-                netem.delayMs = 25;
-                a.node = "client";
-                b.node = "relay";
-              };
-            };
+          movieOptions = ''
+            -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
+            -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1'';
+          muxOptions = "-movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4";
+          relayCommand = command: upstream: duplex: ''
+            ${command} --listen 443 ${
+              lib.optionalString (upstream != null)
+                "--connect 'https://${upstream}${lib.optionalString (!duplex) "#upstream"}'"
+            } \
+              --relay-namespace "tos--*" ${lib.optionalString duplex ''--relay-namespace "game--*"''} --sub "*" --pub "*" \
+              --cache-max-obj 1048576 --cache-avg-obj 65536 --cache-depth 64
+          '';
+          smoke = import ./smoke.nix {
+            inherit
+              pkgs
+              movieOptions
+              muxOptions
+              relayCommand
+              ;
           };
+          multipath = import ./multipath.nix {
+            inherit pkgs runExperiment relayCommand;
+            base = smoke "noq" moqPackages.moq-cli;
+            multipathMoq = moqPackages.moq-cli-multipath;
+          };
+
+          mkNetwork =
+            links:
+            let
+              count = builtins.length links;
+              nodes = [ "client" ] ++ map (link: link.to) links ++ [ "server" ];
+              segments = lib.imap0 (
+                i: link:
+                let
+                  number = toString (i + 1);
+                  subnet = "10.0.${number}";
+                in
+                {
+                  iface = "veth${number}";
+                  from = builtins.elemAt nodes i;
+                  inherit (link) to;
+                  netem = link.netem or null;
+                  network = "${subnet}.0";
+                  left = "${subnet}.1";
+                  right = "${subnet}.2";
+                }
+              ) (links ++ [ { to = "server"; } ]);
+              segment = builtins.elemAt segments;
+              path = lib.take count segments;
+              interface =
+                link: address: via: destinations:
+                lib.nameValuePair link.iface (
+                  {
+                    ipv4.addresses = [
+                      {
+                        inherit address;
+                        prefixLength = 24;
+                      }
+                    ];
+                    ipv4.routes = map (destination: {
+                      address = destination.network;
+                      prefixLength = 24;
+                      inherit via;
+                    }) destinations;
+                  }
+                  // lib.optionalAttrs (link.netem ? extraArgs) { netem.extraArgs = link.netem.extraArgs; }
+                );
+            in
+            assert lib.assertMsg (
+              count >= 1 && count <= 254 && (lib.last links).to == "origin"
+            ) "A measurement topology must have 1–254 links ending at origin";
+            assert lib.assertMsg (
+              lib.all (node: builtins.match "[a-z][a-z0-9_-]*" node != null) nodes
+              && builtins.length (lib.unique nodes) == builtins.length nodes
+            ) "Measurement topology node names must be distinct, shell-safe names";
+            {
+              clientNeighbor = (segment 0).right;
+              originAddress = (segment (count - 1)).right;
+              originLocal = (segment count).left;
+              relayPeers = builtins.listToAttrs (
+                lib.imap0 (i: link: lib.nameValuePair link.to (segment (i + 1)).right) (lib.init links)
+              );
+              veths = builtins.listToAttrs (
+                map (
+                  link:
+                  lib.nameValuePair link.iface {
+                    netem = if link.netem == null then null else builtins.removeAttrs link.netem [ "extraArgs" ];
+                    a.node = link.from;
+                    b.node = link.to;
+                  }
+                ) segments
+              );
+              nodes = builtins.listToAttrs (
+                lib.imap0 (
+                  i: node:
+                  let
+                    left = segment (i - 1);
+                    right = segment i;
+                  in
+                  lib.nameValuePair node (
+                    {
+                      workDir = node;
+                      networking.interfaces = builtins.listToAttrs (
+                        # The producer's local subnet is not routed through the chain.
+                        lib.optional (i > 0) (
+                          interface left left.right left.left (lib.optionals (i <= count) (lib.take (i - 1) path))
+                        )
+                        ++ lib.optional (i <= count) (interface right right.left right.right (lib.drop (i + 1) path))
+                      );
+                    }
+                    // lib.optionalAttrs (i > 0 && i < count) {
+                      sysctl."net.ipv4.ip_forward" = 1;
+                    }
+                  )
+                ) nodes
+              );
+            };
+
           player = pkgs.stdenv.mkDerivation {
             pname = "measure-player";
             version = "1";
@@ -203,210 +193,298 @@
             installPhase = "install -Dm755 measure-player $out/bin/measure-player";
             meta.mainProgram = "measure-player";
           };
-          measureRelay = upstream: duplex: ''
+          duration = 10;
+          playerTimeout = duration + 45;
+          play = "timeout ${toString playerTimeout}s measure-player";
+          playerFiles = ''"''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}'';
+          metricsEnv = ''
             export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
             mkdir -p "$QLOGDIR"
-            exec moq --backend quiche --listen 443 ${pkgs.lib.optionalString (upstream != null) "--connect 'https://${upstream}${pkgs.lib.optionalString (!duplex) "#upstream"}'"} \
-              --relay-namespace "tos--*" ${pkgs.lib.optionalString duplex ''--relay-namespace "game--*"''} --sub "*" --pub "*" \
-              --cache-max-obj 1048576 --cache-avg-obj 65536 --cache-depth 64
           '';
-          measurement = mode: duplex: let
-            twoHop = mode != null;
-            split = mode == "split";
-            name = "moq-measure" + pkgs.lib.optionalString duplex "-duplex" + pkgs.lib.optionalString twoHop "-${mode}";
-            duration = if twoHop then 10 else 2;
-          in pkgs.lib.recursiveUpdate (pkgs.lib.recursiveUpdate (config "quiche" inputs'.moq.packages.moq-cli null) ({
-            inherit name;
-            workDir = "./results/${name}-{run}";
-            workDirEnsureEmpty = true;
-            nodePackages = [ inputs'.moq.packages.moq-cli pkgs.coreutils pkgs.ffmpeg-headless pkgs.python3 player ];
-            testbedPackages = pkgs.lib.mkOptionDefault [ pkgs.zstd ];
-            postRun = ''
-              timeout 15s ${pkgs.bash}/bin/bash -c '
-                until [ -f server/.moq-done ] && [ -f server/.stats-done ]; do sleep 0.1; done
-              ' || {
-                echo "measurement teardown did not complete for server" >&2
-                exit 1
-              }
-              rm server/.moq-done server/.stats-done
-              for qlog in */qlog/*.sqlog */qlog/*.qlog; do
-                if [[ -f "$qlog" ]]; then
-                  zstd -q --rm -- "$qlog"
+          encode = command: options: ''
+            # Length-prefixed NALs keep encoder and fMP4 sample sizes equal for the exporter.
+            ${command} -nostdin -y -v error -xerror \
+              ${options} \
+              -stats_enc_post /tmp/video-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
+              -stats_mux_pre /tmp/video-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
+              ${muxOptions}
+          '';
+          simplexWorkload = {
+            playVideo = "exec ${play} ${playerFiles}";
+            encoder = encode "exec ffmpeg" movieOptions;
+          };
+          duplexWorkload = {
+            clientMoqArgs = ''--pub game --pub "game--input#passive&datagram" --in "game--input#file=/tmp/input"'';
+            serverMoqArgs = ''--sub "game--input#filter=next-group-start" --out "game--input#file=/tmp/input"'';
+            playVideo = ''
+              trap 'kill "''${player_pid:-}" "''${probe_pid:-}" 2>/dev/null || true; touch .player-done' EXIT
+              # Keep the publisher's input open while the final probes drain.
+              exec 3<>/tmp/input
+              ${play} --profile live --probe-marker ${playerFiles} &
+              player_pid=$!
+              until [[ -f .probe-ready ]]; do
+                if ! kill -0 "$player_pid" 2>/dev/null; then
+                  echo "player stopped before the duplex measurement was ready" >&2
+                  exit 1
                 fi
+                sleep 0.02
               done
-              ${pkgs.python3}/bin/python3 ${./export.py} .
-             '' + pkgs.lib.optionalString twoHop ''
-              ${pkgs.python3}/bin/python3 ${./summary.py} .
+              python3 ${./synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (duration - 2)} &
+              probe_pid=$!
+              wait "$probe_pid"
+              wait "$player_pid"
             '';
-            nodes.client.workDir = "client";
-            nodes.relay.workDir = "relay";
-            nodes.server.workDir = "server";
-             postSetup = ''
-              if (( $# )); then
-                printf '%s\0' "$@" > client/player-args
-              fi
-              jail enter client ${pkgs.bash}/bin/bash -c 'mkdir -p qlog; mkfifo /tmp/sv.mp4'
-              jail enter server ${pkgs.bash}/bin/bash -c '
-                mkdir -p qlog
-                 mkfifo /tmp/pv.mp4 /tmp/video-enc /tmp/video-mux
-               '
-             '' + pkgs.lib.optionalString duplex ''
-               jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/input
-               jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/input /tmp/video-raw
-               client_clock=$(jail enter client ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
-               server_clock=$(jail enter server ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
-               if [[ -z "$client_clock" || "$client_clock" != "$server_clock" ]]; then
-                 echo "client and server do not share a monotonic clock" >&2
-                 exit 1
-               fi
-             '';
-             scripts = pkgs.lib.optionalAttrs duplex {
-               probe-ready.exec = ''
-                 until grep -Fq '"event":"measurement"' client/player.jsonl 2>/dev/null &&
-                       awk '/"event":"subscription"/ && /"state":"accepted"/ && /"track":"game--input"/ {
-                         found=1; exit
-                       } END { exit !found }' server/app.jsonl 2>/dev/null; do
-                   sleep 0.02
-                 done
-                 touch client/.probe-ready
-               '';
-             };
-            nodes.client.scripts = {
-              moq.exec = ''
-                export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
-                 exec moq --backend quiche --connect https://${if twoHop && !split then "2.0.0.2" else "1.0.0.2"} --cache-depth 128 \
-                 --sub "tos--video#filter=next-group-start" \
-                 --out "tos--video#file=/tmp/sv.mp4"${pkgs.lib.optionalString duplex '' \
-                 --pub game --pub "game--input#passive&datagram" --in "game--input#file=/tmp/input"''}
+            encoder =
+              encode "ffmpeg" ''
+                -f rawvideo -pixel_format gray -video_size 1280x720 -framerate 60 -i /tmp/video-raw \
+                -map 0:v:0 -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -sc_threshold 0 -bf 0 \
+                -pix_fmt yuv420p -b:v 6M -maxrate 8M -bufsize 2M -threads 2 -x264-params annexb=0''
+              + ''
+                touch .encoder-done
               '';
-              main = {
+            serverScripts.renderer.exec = ''
+              exec python3 ${./synthetic-input.py} render /tmp/input render.jsonl \
+                --stop-file .render-stop > /tmp/video-raw
+            '';
+            postSetup = ''
+              jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/input
+              jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/input /tmp/video-raw
+              client_clock=$(jail enter client ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
+              server_clock=$(jail enter server ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
+              if [[ -z "$client_clock" || "$client_clock" != "$server_clock" ]]; then
+                echo "client and server do not share a monotonic clock" >&2
+                exit 1
+              fi
+            '';
+            scripts = {
+              drain-encoder = {
                 await = true;
                 exec = ''
-                  args=()
-                  if [[ -f player-args ]]; then
-                    mapfile -d "" -t args < player-args
-                  fi
-                   ${if !duplex then ''
-                     exec timeout ${toString (duration + 45)}s measure-player "''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}
-                   '' else ''
-                     # Keep the publisher's input open while the final probes drain.
-                     exec 3<>/tmp/input
-                     timeout ${toString (duration + 45)}s measure-player --profile live --probe-marker \
-                       "''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration} &
-                     player_pid=$!
-                     trap 'kill "$player_pid" "''${probe_pid:-}" 2>/dev/null || true' EXIT
-                     until [[ -f .probe-ready ]]; do
-                       if ! kill -0 "$player_pid" 2>/dev/null; then
-                         echo "player stopped before the duplex measurement was ready" >&2
-                         exit 1
-                       fi
-                       sleep 0.02
-                     done
-                     python3 ${./synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (duration - 2)} &
-                     probe_pid=$!
-                     wait "$probe_pid"
-                     wait "$player_pid"
-                   ''}
+                  timeout ${toString (playerTimeout + 5)}s ${pkgs.bash}/bin/bash -c '
+                    until [[ -f client/.player-done ]]; do sleep 0.02; done
+                  ' || {
+                    echo "duplex client did not signal the end of playback" >&2
+                    exit 1
+                  }
+                  # Drain the encoder while MoQ is still reading the MP4 FIFO.
+                  touch server/.render-stop
+                  timeout 15s ${pkgs.bash}/bin/bash -c '
+                    until [[ -f server/.encoder-done ]]; do sleep 0.1; done
+                  ' || {
+                    echo "duplex video encoder did not drain successfully" >&2
+                    exit 1
+                  }
+                  rm client/.player-done server/.render-stop server/.encoder-done
                 '';
               };
-            };
-            nodes.relay.scripts.main.exec =
-               if twoHop && !split then ""
-               else measureRelay "2.0.0.2" duplex;
-             nodes.server.scripts = (pkgs.lib.optionalAttrs duplex {
-               renderer.exec = ''
-                 exec python3 ${./synthetic-input.py} render /tmp/input render.jsonl > /tmp/video-raw
-               '';
-             }) // {
-              main.exec = ''
-                export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
-                # The jail launcher can exit before MoQ finishes flushing its qlog.
-                trap ':' INT TERM
-                trap 'touch .moq-done' EXIT
-                 moq --backend quiche ${if twoHop then "--connect https://3.0.0.1" else "--listen 443"} --pub tos --cache-depth 128 \
-                   --pub "tos--video#passive" \
-                   --in "tos--video#file=/tmp/pv.mp4"${pkgs.lib.optionalString duplex '' \
-                   --sub "game--input#filter=next-group-start" --out "game--input#file=/tmp/input"''}
-               '';
-               ffmpeg.exec = ''
-                 # Length-prefixed NALs keep encoder and fMP4 sample sizes equal for the exporter.
-                 exec ffmpeg -nostdin -y -v error -xerror \
-                   ${if duplex then ''
-                     -f rawvideo -pixel_format gray -video_size 1280x720 -framerate 60 -i /tmp/video-raw \
-                     -map 0:v:0 -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -sc_threshold 0 -bf 0 \
-                     -pix_fmt yuv420p -b:v 6M -maxrate 8M -bufsize 2M -threads 2 -x264-params annexb=0 \
-                   '' else ''
-                     -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
-                     -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1 \
-                   ''}\
-                  -stats_enc_post /tmp/video-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                  -stats_mux_pre /tmp/video-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-                  -movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4
-              '';
-              collect.exec = ''
-                # Drain the stats FIFOs to EOF even if the jail launcher is stopped.
-                trap "" INT TERM
-                python3 ${./collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux
-                touch .stats-done
+              probe-ready.exec = ''
+                until grep -Fq '"event":"measurement"' client/player.jsonl 2>/dev/null &&
+                      awk '/"event":"subscription"/ && /"state":"accepted"/ && /"track":"game--input"/ {
+                        found=1; exit
+                      } END { exit !found }' server/app.jsonl 2>/dev/null; do
+                  sleep 0.02
+                done
+                touch client/.probe-ready
               '';
             };
-           })) (pkgs.lib.optionalAttrs twoHop {
-            nodes = {
-              client = {
-                networking.interfaces.veth1.ipv4.routes = [
-                  { address = "2.0.0.0"; prefixLength = 24; via = "1.0.0.2"; }
-                ];
-              };
-              relay = {
-                sysctl."net.ipv4.ip_forward" = 1;
-              };
-              origin = {
-                workDir = "origin";
-                networking.interfaces = {
-                  veth2.ipv4.addresses = [ { address = "2.0.0.2"; prefixLength = 24; } ];
-                  veth2.ipv4.routes = [
-                    { address = "1.0.0.0"; prefixLength = 24; via = "2.0.0.1"; }
-                  ];
-                  veth3.ipv4.addresses = [ { address = "3.0.0.1"; prefixLength = 24; } ];
-                };
-                 scripts.main.exec = measureRelay null duplex;
-              };
-              server.networking.interfaces.veth2.ipv4.addresses = [
-                { address = "3.0.0.2"; prefixLength = 24; }
+          };
+          measurement =
+            name: network: split: duplex:
+            let
+              workload = if duplex then duplexWorkload else simplexWorkload;
+              clientPeer = if split then network.clientNeighbor else network.originAddress;
+              relay = upstream: metricsEnv + relayCommand "exec moq --backend quiche" upstream duplex;
+            in
+            {
+              inherit name;
+              inherit (network) veths;
+              workDir = "./results/${name}-{run}";
+              workDirEnsureEmpty = true;
+              nodePackages = [
+                moqPackages.moq-cli
+                pkgs.coreutils
+                pkgs.ffmpeg-headless
+                pkgs.python3
+                player
               ];
+              testbedPackages = lib.mkOptionDefault [ pkgs.zstd ];
+              postRun = ''
+                timeout 15s ${pkgs.bash}/bin/bash -c '
+                  until [ -f server/.moq-done ] && [ -f server/.stats-done ]; do sleep 0.1; done
+                ' || {
+                  echo "measurement teardown did not complete for server" >&2
+                  exit 1
+                }
+                rm server/.moq-done server/.stats-done
+                for qlog in */qlog/*.sqlog */qlog/*.qlog; do
+                  if [[ -f "$qlog" ]]; then
+                    zstd -q --rm -- "$qlog"
+                  fi
+                done
+                ${pkgs.python3}/bin/python3 ${./export.py} .
+                ${pkgs.python3}/bin/python3 ${./summary.py} .
+              '';
+              postSetup = ''
+                if (( $# )); then
+                  printf '%s\0' "$@" > client/player-args
+                fi
+                jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/sv.mp4
+                jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/pv.mp4 /tmp/video-enc /tmp/video-mux
+              ''
+              + (workload.postSetup or "");
+              scripts = workload.scripts or { };
+              nodes = lib.recursiveUpdate network.nodes (
+                {
+                  origin.scripts.main.exec = relay null;
+                  client.scripts = {
+                    moq.exec = metricsEnv + ''
+                      exec moq --backend quiche --connect https://${clientPeer} --cache-depth 128 \
+                        --sub "tos--video#filter=next-group-start" \
+                        --out "tos--video#file=/tmp/sv.mp4" ${workload.clientMoqArgs or ""}
+                    '';
+                    main = {
+                      await = true;
+                      exec = ''
+                        args=()
+                        if [[ -f player-args ]]; then
+                          mapfile -d "" -t args < player-args
+                        fi
+                        ${workload.playVideo}
+                      '';
+                    };
+                  };
+                  server.scripts = (workload.serverScripts or { }) // {
+                    main.exec = metricsEnv + ''
+                      # The jail launcher can exit before MoQ finishes flushing its qlog.
+                      trap ':' INT TERM
+                      trap 'touch .moq-done' EXIT
+                      moq --backend quiche --connect https://${network.originLocal} --pub tos --cache-depth 128 \
+                        --pub "tos--video#passive" \
+                        --in "tos--video#file=/tmp/pv.mp4" ${workload.serverMoqArgs or ""}
+                    '';
+                    ffmpeg.exec = workload.encoder;
+                    collect.exec = ''
+                      # Drain the stats FIFOs to EOF even if the jail launcher is stopped.
+                      trap "" INT TERM
+                      python3 ${./collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux
+                      touch .stats-done
+                    '';
+                  };
+                }
+                // lib.optionalAttrs split (
+                  lib.mapAttrs (_: upstream: { scripts.main.exec = relay upstream; }) network.relayPeers
+                )
+              );
             };
-            veths = {
-              veth1.netem = {
-                delayMs = 8;
-                lossPercent = 0.05;
-              };
-              veth2 = {
-                netem.delayMs = 8;
-                b.node = "origin";
-              };
-              veth3 = {
-                a.node = "origin";
-                b.node = "server";
-                b.iface = "veth2";
-              };
-            };
-          });
+          measurements = lib.concatMapAttrs (
+            topology: links:
+            let
+              network = mkNetwork links;
+            in
+            assert lib.assertMsg (
+              builtins.match "[a-z0-9]+(-[a-z0-9]+)*" topology != null
+            ) "Use lowercase letters, digits and hyphens in measurement topology names";
+            builtins.listToAttrs (
+              lib.concatMap
+                (
+                  mode:
+                  map
+                    (
+                      duplex:
+                      let
+                        workload = if duplex then "duplex" else "simplex";
+                        target = "measure-${topology}-${workload}-${mode}";
+                      in
+                      lib.nameValuePair target (
+                        runExperiment true (measurement "moq-${target}" network (mode == "split") duplex)
+                      )
+                    )
+                    [
+                      false
+                      true
+                    ]
+                )
+                [
+                  "direct"
+                  "split"
+                ]
+            )
+          ) (import ./topologies.nix);
         in
         {
-          devShells.default = pkgs.mkShell { packages = [ pkgs.python3 pkgs.zstd ]; };
-          packages.default = runExperiment false (config "quiche" inputs'.moq.packages.moq-cli null);
-          packages.noq = runExperiment false (config "noq" inputs'.moq.packages.moq-cli null);
-          packages.noq-local = runExperiment false (config "noq" inputs'.moq.packages.moq-cli-local-noq null);
-           packages.measure = runExperiment true (measurement null false);
-           packages.measure-direct = runExperiment true (measurement "direct" false);
-           packages.measure-split = runExperiment true (measurement "split" false);
-           packages.measure-duplex-direct = runExperiment true (measurement "direct" true);
-           packages.measure-duplex-split = runExperiment true (measurement "split" true);
-          packages.measure-player = player;
-          packages.mpquic-min-rtt = runExperiment false (config "noq" inputs'.moq.packages.moq-cli "min-rtt");
-          packages.mpquic-blest = runExperiment false (config "noq" inputs'.moq.packages.moq-cli "blest");
-          packages.mermaid = nixnet.mkMermaid (config "quiche" inputs'.moq.packages.moq-cli null);
-          packages.mermaid-svg = nixnet.mkMermaidSvg (config "quiche" inputs'.moq.packages.moq-cli null);
+          devShells.default = pkgs.mkShell {
+            packages = [
+              pkgs.python3
+              pkgs.zstd
+            ];
+          };
+          packages = {
+            default = runExperiment false (smoke "quiche" moqPackages.moq-cli);
+            noq = runExperiment false (smoke "noq" moqPackages.moq-cli);
+            noq-local = runExperiment false (smoke "noq" moqPackages.moq-cli-local-noq);
+            measure-player = player;
+            mermaid = nixnet.mkMermaid (smoke "quiche" moqPackages.moq-cli);
+            mermaid-svg = nixnet.mkMermaidSvg (smoke "quiche" moqPackages.moq-cli);
+          }
+          // measurements
+          // multipath;
+          checks.measurement-chain =
+            let
+              jitter = [
+                "delay"
+                "8ms"
+                "4ms"
+                "distribution"
+                "normal"
+              ];
+              network = mkNetwork [
+                {
+                  to = "relay1";
+                  netem.delayMs = 8;
+                }
+                {
+                  to = "relay2";
+                  netem = {
+                    extraArgs = jitter;
+                    loss.random.percent = 0.05;
+                  };
+                }
+                { to = "origin"; }
+              ];
+              direct = measurement "test-direct" network false false;
+              split = measurement "test-split" network true true;
+              sameNetwork = lib.all (node: direct.nodes.${node}.networking == split.nodes.${node}.networking) (
+                builtins.attrNames network.nodes
+              );
+            in
+            assert direct.veths == split.veths && sameNetwork;
+            assert direct.veths.veth2.netem == { loss.random.percent = 0.05; };
+            assert lib.all (node: direct.nodes.${node}.networking.interfaces.veth2.netem.extraArgs == jitter) [
+              "relay1"
+              "relay2"
+            ];
+            assert
+              direct.nodes.relay1.networking.interfaces.veth2.ipv4.routes == [
+                {
+                  address = "10.0.3.0";
+                  prefixLength = 24;
+                  via = "10.0.2.2";
+                }
+              ];
+            assert
+              direct.nodes.relay2.networking.interfaces.veth2.ipv4.routes == [
+                {
+                  address = "10.0.1.0";
+                  prefixLength = 24;
+                  via = "10.0.2.1";
+                }
+              ];
+            assert !(direct.nodes.relay1 ? scripts) && !(direct.nodes.relay2 ? scripts);
+            assert lib.hasInfix "https://10.0.3.2" direct.nodes.client.scripts.moq.exec;
+            assert lib.hasInfix "https://10.0.1.2" split.nodes.client.scripts.moq.exec;
+            assert lib.hasInfix "https://10.0.2.2" split.nodes.relay1.scripts.main.exec;
+            assert lib.hasInfix "https://10.0.3.2" split.nodes.relay2.scripts.main.exec;
+            pkgs.runCommand "measurement-chain" { } "touch $out";
         };
     };
 }

@@ -25,16 +25,15 @@ target. The default, `#noq`, and `#noq-local` runs do not enable multipath.
 
 ## Quiche measurement
 
-Run `nix run ./moq_cli/nixnet#measure` from the repository root. This uses the
-same three-node topology as the default smoke test and stores each run in a
-new numbered directory (`moq-measure-00`, `moq-measure-01`, etc.) under
-`moq_cli/nixnet/results/`. NixNet refuses to overwrite a nonempty explicitly
-selected run directory. It waits for the clocked video player, stops the
-nodes, compresses the qlogs with zstd, and runs the pinned Python exporter. A
-failing player or exporter fails the run; keep the directory for diagnosis.
+Run `nix run ./moq_cli/nixnet#measure-leo-simplex-direct` from the repository
+root. Each run gets a new numbered directory under `moq_cli/nixnet/results/`.
+NixNet refuses to overwrite a nonempty explicitly selected run directory. It
+waits for the clocked video player, stops the nodes, compresses the qlogs with
+zstd, and runs the pinned Python exporter and summary. A failing player or
+exporter fails the run; keep the directory for diagnosis.
 See [SCHEMA.md](SCHEMA.md) for the fields and measurement points of each artifact.
 
-Each node has its own `app.jsonl` and `qlog/`; the client also has
+Each MoQ node has its own `app.jsonl` and `qlog/`; the client also has
 `player.jsonl`, and the server has `source.jsonl`, timestamped when the two
 FFmpeg video encoder/mux stats FIFOs are read. Qlogs are kept losslessly as `.zst`
 archives. The exporter reads both archived and plain qlogs, streaming
@@ -61,18 +60,17 @@ such inference is made. Latency is encoder-stat observation to actual play;
 playout lateness is actual minus scheduled play time, and signed jitter is
 actual spacing minus scheduled spacing, only for adjacent played source units
 with increasing scheduled and media timestamps and no player-reported
-underrun between them. Drops and underruns leave jitter blank. For `#measure`,
-the measurement horizon is two seconds of playout: trailing cached or written units may be
-`playout_missing` simply because they lie beyond that horizon, not because
-they were lost.
+underrun between them. Drops and underruns leave jitter blank. Trailing cached
+or written units can be `playout_missing` simply because they lie beyond the
+measurement horizon, not because they were lost.
 These observations do not reconstruct QUIC byte transfers; qlog,
 application and player evidence have different meanings.
 
 ### Playback profiles
 
 ```sh
-nix run ./moq_cli/nixnet#measure-direct -- --profile low-latency --target-ms 500
-nix run ./moq_cli/nixnet#measure-split -- --profile live
+nix run ./moq_cli/nixnet#measure-leo-simplex-direct -- --profile low-latency --target-ms 500
+nix run ./moq_cli/nixnet#measure-leo-simplex-split -- --profile live
 ```
 
 - **`fixed` (default):** wait for 500 ms of contiguous decoded video, then
@@ -101,13 +99,13 @@ standalone player is also available as `nix run ./moq_cli/nixnet#measure-player
 For offline checks and re-export, use Python and zstd from `nix develop
 ./moq_cli/nixnet` or install them locally. From the repository root, re-export
 a retained run with `python3 moq_cli/nixnet/export.py
-moq_cli/nixnet/results/moq-measure-00`; raw inputs are never modified.
+moq_cli/nixnet/results/moq-measure-leo-simplex-direct-00`; raw inputs are never modified.
 
 ## Direct versus split relay
 
 ```sh
-nix run ./moq_cli/nixnet#measure-direct
-nix run ./moq_cli/nixnet#measure-split
+nix run ./moq_cli/nixnet#measure-leo-simplex-direct
+nix run ./moq_cli/nixnet#measure-leo-simplex-split
 ```
 
 Both targets use **one physical topology**:
@@ -134,18 +132,18 @@ Encoder and cache settings are the same in both modes. Choose the same
 playback profile and target when comparing them. No bandwidth cap or variable
 delay is added. Link impairments use NixNet's declarative netem settings.
 
-Each run plays for 10 seconds and writes a fresh `moq-measure-direct-00`
-or `moq-measure-split-00` directory under `moq_cli/nixnet/results/`,
+Each run plays for 10 seconds and writes a fresh `moq-measure-leo-simplex-direct-00`
+or `moq-measure-leo-simplex-split-00` directory under `moq_cli/nixnet/results/`,
 incrementing the suffix on subsequent runs. The run also writes `summary.json`.
-The direct mode's routing-only node has no application trace or qlog.
-Smoke tests and `#measure` still play for two seconds.
+The direct mode's routing-only nodes have no application trace or qlog.
+Smoke tests still play for two seconds.
 
 Compare retained runs, or regenerate summaries:
 
 ```sh
 python3 moq_cli/nixnet/summary.py \
-  moq_cli/nixnet/results/moq-measure-direct-00 \
-  moq_cli/nixnet/results/moq-measure-split-00
+  moq_cli/nixnet/results/moq-measure-leo-simplex-direct-00 \
+  moq_cli/nixnet/results/moq-measure-leo-simplex-split-00
 ```
 
 The command writes each run's `summary.json` and prints a JSON array. For video,
@@ -179,12 +177,12 @@ and for the adaptive profiles, which adjust playout without rewriting media.
 ### Synthetic duplex workload
 
 ```sh
-nix run ./moq_cli/nixnet#measure-duplex-direct
-nix run ./moq_cli/nixnet#measure-duplex-split
+nix run ./moq_cli/nixnet#measure-leo-duplex-direct
+nix run ./moq_cli/nixnet#measure-leo-duplex-split
 ```
 
-These runs use the same physical links and impairments as `measure-direct`
-and `measure-split`, with one bidirectional MoQ session per hop. The client
+These runs use the same physical links and impairments as the LEO simplex
+targets, with one bidirectional MoQ session per hop. The client
 publishes `game--input` in object datagrams and subscribes to `tos--video`
 on the same connection. The producer does the reverse. Relays announce
 both namespaces; `#upstream` is not used on the duplex links because it
@@ -214,6 +212,31 @@ exact probe ID (`live` is the default profile). A received probe can be
 superseded before rendering, or its marked frames may never be played;
 neither is an uplink loss. A probe absent at run end is not proof of a
 specific packet loss.
+
+## Adding a topology
+
+Add a named link list to [`topologies.nix`](topologies.nix). The first link
+starts at `client`; each link's `to` becomes the next link's starting node.
+End at `origin`. Use distinct lowercase node names and omit `netem` for an
+unshaped link. NixNet applies link-level `netem` in both directions. The
+`delayMs` value is one-way, and `loss.random.percent` is a percentage. The
+unimpeded producer link is added automatically. The generator copies
+`netem.extraArgs` to both endpoint interfaces because NixNet only accepts it
+there. For custom delay in `extraArgs`, omit `delayMs` on that link. No node
+scripts or routes need to be copied.
+
+Each entry generates four targets:
+`measure-<name>-simplex-direct`, `measure-<name>-simplex-split`,
+`measure-<name>-duplex-direct`, and `measure-<name>-duplex-split`. There is no
+default measurement topology. To compare direct and split,
+use the same player arguments in both runs. For example, pass
+`-- --profile low-latency --target-ms 150` to use a 150 ms player target. This
+does not change the duplex input metric's fixed 50 ms reporting threshold.
+
+## Offline checks
+
+`nix flake check ./moq_cli/nixnet` from the repository root checks generated
+routes and relay placement for a two-relay chain.
 
 Offline checks: `python3 -m unittest -v test_export test_summary` and
 `python3 test-synthetic-input.py` from this directory.

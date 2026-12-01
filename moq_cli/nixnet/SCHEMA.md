@@ -1,9 +1,10 @@
 # NixNet measurement artifacts
 
 Paths are relative to one directory under `results/`. `server` is the video
-producer, `client` is the subscriber and headless player, and `relay` and
-`origin` are forwarding nodes when present. A routing-only node has no MoQ
-trace. The video track is `tos--video`; the synthetic duplex runs also carry
+producer, `client` is the subscriber and headless player, and `origin` is the
+producer's local MoQ relay. Intermediate nodes are named by the topology.
+They run MoQ relays in split mode and route IP without a MoQ trace in direct
+mode. The video track is `tos--video`; the synthetic duplex runs also carry
 `game--input` in the reverse direction.
 
 Wall-clock timestamps are Unix microseconds unless noted. Media timestamps,

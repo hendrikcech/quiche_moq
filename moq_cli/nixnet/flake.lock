@@ -134,11 +134,11 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1784534934,
-        "narHash": "sha256-m6qDOFIZ1WBBXSJJiVj8MHxXgOLMDHdrGw2UlEqPOsY=",
+        "lastModified": 1795188259,
+        "narHash": "sha256-nU5kF5TK2PKJBEJXQThaY3epuLkiYJg6Wdti7ryVVd4=",
         "owner": "birneee",
         "repo": "nixnet",
-        "rev": "b4f08fa0b6efd779995fdfa9d1e6c446a9f18024",
+        "rev": "76c601969563280ec0471d32861b091dacb7d6d8",
         "type": "github"
       },
       "original": {
