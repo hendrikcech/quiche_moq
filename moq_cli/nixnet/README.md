@@ -32,6 +32,7 @@ new numbered directory (`moq-measure-00`, `moq-measure-01`, etc.) under
 selected run directory. It waits for the clocked video player, stops the
 nodes, compresses the qlogs with zstd, and runs the pinned Python exporter. A
 failing player or exporter fails the run; keep the directory for diagnosis.
+See [SCHEMA.md](SCHEMA.md) for the fields and measurement points of each artifact.
 
 Each node has its own `app.jsonl` and `qlog/`; the client also has
 `player.jsonl`, and the server has `source.jsonl`, timestamped when the two
@@ -70,23 +71,26 @@ application and player evidence have different meanings.
 ### Playback profiles
 
 ```sh
-nix run ./moq_cli/nixnet#measure-leo-direct -- --profile live-sports --target-ms 500
-nix run ./moq_cli/nixnet#measure-leo-split -- --profile cloud-gaming
+nix run ./moq_cli/nixnet#measure-leo-direct -- --profile low-latency --target-ms 500
+nix run ./moq_cli/nixnet#measure-leo-split -- --profile live
 ```
 
 - **`fixed` (default):** wait for 500 ms of contiguous decoded video, then
   play at 1×. Use this profile to compare transports.
-- **`live-sports`:** `--target-ms` sets both startup depth and the live-lag
+- **`low-latency`:** `--target-ms` sets both startup depth and the live-lag
   target (default 500 ms, range 1–1999 ms). Play at 1×, or at 1.03× when
   behind target and enough contiguous video is ready. Never slow below 1×.
   At 2 s of estimated lag, jump forward when a newer decoded position is
   available, retaining about the target depth when possible. Lag is estimated
   from the fastest observed decode arrival and the source media clock, so
   2 s is a catch-up threshold, not an end-to-end latency guarantee.
-- **`cloud-gaming`:** start on the first decoded frame with no startup buffer.
+- **`live`:** start on the first decoded frame with no startup buffer.
   Present the freshest decoded frame at each presentation opportunity;
   replace queued stale frames instead of changing speed. This is a headless
   playout measurement, not an input-to-photon benchmark.
+
+`low-latency` replaces `live-sports`, and `live` replaces `cloud-gaming`.
+The old names are no longer accepted by the CLI.
 
 Both adaptive profiles only skip **decoded** frames. They cannot bypass a
 blocked or slow compressed stream before decode. Intentional skips are logged
@@ -172,5 +176,5 @@ and for the adaptive profiles, which adjust playout without rewriting media.
 
 Offline checks: `python3 -m unittest -v test_export test_summary` from this
 directory. `test-measure-player.py /path/to/measure-player` additionally checks
-FIFO playback, packet offsets, gaps, CLI validation, and sports and gaming
+FIFO playback, packet offsets, gaps, CLI validation, and adaptive profile
 recovery from bursty delivery; it requires `ffmpeg` and `ffprobe` on `PATH`.

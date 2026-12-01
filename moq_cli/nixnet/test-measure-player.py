@@ -130,39 +130,42 @@ with tempfile.TemporaryDirectory() as tmp:
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     write_gap(gap, 25, 2_400_000)
-    sports = replay(["--profile", "live-sports", "--target-ms", "360"], gap.read_bytes(),
-                    [(0, fragments[25], 1.05), (fragments[25], fragments[100], 0)], 2)
-    measurement = next(e for e in sports if e["event"] == "measurement")
-    assert (measurement["profile"], measurement["target_us"]) == ("live-sports", 360000)
-    buffers = [e for e in sports if e["event"] == "buffer"]
+    low_latency = replay(["--profile", "low-latency", "--target-ms", "360"], gap.read_bytes(),
+                         [(0, fragments[25], 1.05), (fragments[25], fragments[100], 0)], 2)
+    measurement = next(e for e in low_latency if e["event"] == "measurement")
+    assert (measurement["profile"], measurement["target_us"]) == ("low-latency", 360000)
+    buffers = [e for e in low_latency if e["event"] == "buffer"]
     assert {e["playback_rate_pct"] for e in buffers} == {100, 103}
     assert all(e["contiguous_ready_us"] >= 360000 for e in buffers
                if e["reason"] == "rate_change" and e["playback_rate_pct"] == 103)
     assert any(e["reason"] == "underrun" and e["playback_rate_pct"] == 100 for e in buffers)
-    assert any(e.get("outcome") == "catchup_drop" for e in sports)
-    played = [e for e in sports if e.get("outcome") == "played"]
+    assert any(e.get("outcome") == "catchup_drop" for e in low_latency)
+    played = [e for e in low_latency if e.get("outcome") == "played"]
     assert any(e["media_pts_us"] >= 3_400_000 for e in played)
     assert any(b["media_pts_us"] - a["media_pts_us"] == 40000 and
                38000 < b["playout_due_us"] - a["playout_due_us"] < 39500
                for a, b in zip(played, played[1:]))
-    default_target = replay(["--profile", "live-sports"], data, [(0, fragments[30], 0)], 1)
+    default_target = replay(["--profile", "low-latency"], data, [(0, fragments[30], 0)], 1)
     assert next(e for e in default_target if e["event"] == "measurement")["target_us"] == 500000
 
-    gaming = replay(["--profile", "cloud-gaming"], data,
-                    [(0, fragments[1], .25), (fragments[1], fragments[48], 0)], 1)
-    startup = next(e for e in gaming if e.get("reason") == "startup")
+    live = replay(["--profile", "live"], data,
+                  [(0, fragments[1], .25), (fragments[1], fragments[48], 0)], 1)
+    measurement = next(e for e in live if e["event"] == "measurement")
+    assert (measurement["profile"], measurement["target_us"]) == ("live", 0)
+    startup = next(e for e in live if e.get("reason") == "startup")
     assert startup["ready_count"] == 1 and startup["startup_target_us"] == 0
-    playout = [e for e in gaming if e["event"] == "playout"]
+    playout = [e for e in live if e["event"] == "playout"]
     played = [e for e in playout if e["outcome"] == "played"]
     assert played[0]["media_pts_us"] == 0 and played[-1]["media_pts_us"] == 47 * 40000
     assert any(e["outcome"] == "catchup_drop" for e in playout)
     assert {e["payload_byte_offset"] for e in playout} <= offsets
     assert all(b["played_us"] - a["played_us"] >= 40000 for a, b in zip(played, played[1:]))
-    assert any(e.get("reason") == "underrun" for e in gaming)
+    assert any(e.get("reason") == "underrun" for e in live)
     for options in (["--profile", "vod"], ["--target-ms", "500"],
-                    ["--profile", "cloud-gaming", "--target-ms", "500"],
-                    ["--profile", "live-sports", "--target-ms", "2000"]):
+                    ["--profile", "live-sports"], ["--profile", "cloud-gaming"],
+                    ["--profile", "live", "--target-ms", "500"],
+                    ["--profile", "low-latency", "--target-ms", "2000"]):
         result = subprocess.run([sys.argv[1], *options, str(video), str(log)],
                                 capture_output=True, timeout=3)
         assert result.returncode == 2, (options, result)
-    print("Sports speed-up and catch-up, gaming burst/stall recovery, and profile CLI verified")
+    print("Low-latency speed-up and catch-up, live burst/stall recovery, and profile CLI verified")

@@ -17,12 +17,12 @@
 
 #define CAPACITY 256
 #define DEFAULT_TARGET_US 500000
-#define SPORTS_LIMIT_US 2000000
+#define LOW_LATENCY_LIMIT_US 2000000
 #define RUN_US 2000000
 #define GAP_TOLERANCE_US 2000
 
-enum Profile { FIXED, LIVE_SPORTS, CLOUD_GAMING };
-static const char *const profiles[] = { "fixed", "live-sports", "cloud-gaming" };
+enum Profile { FIXED, LOW_LATENCY, LIVE };
+static const char *const profiles[] = { "fixed", "low-latency", "live" };
 static enum Profile profile;
 static int target_us = DEFAULT_TARGET_US;
 
@@ -100,7 +100,7 @@ static void buffer_event(Track *t, const char *reason, int64_t playhead)
             "\"playback_rate_pct\":%d,\"underrun\":%s", wall_us(), reason, t->count,
             playhead, contiguous(t, playhead), target_us, rate,
             t->underrun ? "true" : "false");
-    if (profile == LIVE_SPORTS && started)
+    if (profile == LOW_LATENCY && started)
         fprintf(output, ",\"estimated_live_lag_us\":%" PRId64,
                 live_lag(now_us(CLOCK_MONOTONIC), playhead));
     fputs("}\n", output);
@@ -115,7 +115,7 @@ static void enqueue(Track *t, Unit unit)
     /* shortcut: infer a 1x source clock from the fastest decode arrival; use
        producer timestamps if the source is not clocked at 1x or absolute lag matters. */
     int64_t origin = unit.ready - wall_offset - unit.pts;
-    if (profile == LIVE_SPORTS && origin < live_origin)
+    if (profile == LOW_LATENCY && origin < live_origin)
         live_origin = origin;
     int64_t head = started ? media_at(now_us(CLOCK_MONOTONIC))
                             : t->queue[t->head].pts;
@@ -184,7 +184,7 @@ static void *reader(void *arg)
         avcodec_parameters_to_context(codec, stream->codecpar) < 0)
         goto done;
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
-    if (profile == CLOUD_GAMING)
+    if (profile == LIVE)
         codec->thread_count = 1;
     if (avcodec_open2(codec, decoder, NULL) < 0 ||
         !(packet = av_packet_alloc()) || !(frame = av_frame_alloc()))
@@ -248,11 +248,11 @@ static void consume(Track *t, int64_t now, int64_t due, const char *drop)
     pthread_cond_broadcast(&changed);
 }
 
-static void sports_clock(Track *t, int64_t now)
+static void low_latency_clock(Track *t, int64_t now)
 {
     int64_t playhead = media_at(now);
     int64_t lag = live_lag(now, playhead);
-    if (lag >= SPORTS_LIMIT_US && t->count > 1 &&
+    if (lag >= LOW_LATENCY_LIMIT_US && t->count > 1 &&
         t->queue[(t->head + t->count - 1) % CAPACITY].pts > playhead + target_us) {
         /* All queued frames are already decoded: seeking here cannot break references. */
         int skip = t->count - 1;
@@ -303,7 +303,7 @@ int main(int argc, char **argv)
         { "help", no_argument, NULL, 'h' },
         { 0 }
     };
-    const char *usage = "usage: measure-player [--profile fixed|live-sports|cloud-gaming]"
+    const char *usage = "usage: measure-player [--profile fixed|low-latency|live]"
                         " [--target-ms 1..1999] VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n";
     int opt, custom_target = 0;
     while ((opt = getopt_long(argc, argv, "+", options, NULL)) != -1) {
@@ -314,16 +314,16 @@ int main(int argc, char **argv)
         if (opt == 'p') {
             if (!strcmp(optarg, "fixed"))
                 profile = FIXED;
-            else if (!strcmp(optarg, "live-sports"))
-                profile = LIVE_SPORTS;
-            else if (!strcmp(optarg, "cloud-gaming"))
-                profile = CLOUD_GAMING;
+            else if (!strcmp(optarg, "low-latency"))
+                profile = LOW_LATENCY;
+            else if (!strcmp(optarg, "live"))
+                profile = LIVE;
             else {
                 fprintf(stderr, "unknown playback profile: %s\n", optarg);
                 return 2;
             }
         } else if (opt == 't') {
-            custom_target = (int)bounded_integer(optarg, SPORTS_LIMIT_US / 1000 - 1);
+            custom_target = (int)bounded_integer(optarg, LOW_LATENCY_LIMIT_US / 1000 - 1);
             if (!custom_target) {
                 fprintf(stderr, "--target-ms must be an integer between 1 and 1999\n");
                 return 2;
@@ -333,11 +333,11 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (custom_target && profile != LIVE_SPORTS) {
-        fprintf(stderr, "--target-ms requires --profile live-sports\n");
+    if (custom_target && profile != LOW_LATENCY) {
+        fprintf(stderr, "--target-ms requires --profile low-latency\n");
         return 2;
     }
-    if (profile == CLOUD_GAMING)
+    if (profile == LIVE)
         target_us = 0;
     else if (custom_target)
         target_us = custom_target * 1000;
@@ -409,15 +409,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "video reader failed\n");
             return 1;
         }
-        if (profile == LIVE_SPORTS)
-            sports_clock(t, now);
+        if (profile == LOW_LATENCY)
+            low_latency_clock(t, now);
         if (t->count) {
             Unit *u = &t->queue[t->head];
-            int64_t due = profile == CLOUD_GAMING
+            int64_t due = profile == LIVE
                 ? (t->played ? deadline(t->active_until) : clock_mono)
                 : deadline(u->pts);
             if (due <= now) {
-                if (profile == CLOUD_GAMING) {
+                if (profile == LIVE) {
                     while (t->count > 1)
                         consume(t, now, due, "catchup_drop");
                     clock_pts = t->queue[t->head].pts;
@@ -434,7 +434,7 @@ int main(int argc, char **argv)
             if (due < wake) wake = due;
         }
         int64_t playhead = media_at(now);
-        int empty = profile == CLOUD_GAMING
+        int empty = profile == LIVE
             ? !t->count && t->active_until <= playhead : contiguous(t, playhead) == 0;
         if (t->active_until > playhead) {
             int64_t active_end = deadline(t->active_until);

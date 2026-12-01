@@ -1,0 +1,234 @@
+# NixNet measurement artifacts
+
+Paths are relative to one directory under `results/`. `server` is the video
+producer, `client` is the subscriber and headless player, and `relay` and
+`origin` are forwarding nodes when present. A routing-only node has no MoQ
+trace. In this video-only testbed the track is `tos--video`.
+
+Wall-clock timestamps are Unix microseconds unless noted. Media timestamps,
+durations, latency, and jitter in `_us` fields are microseconds, not Unix
+timestamps. Media ticks are converted using the accompanying time base or
+timescale. An empty CSV cell means not applicable, unavailable, or not joined;
+it is not zero. Raw JSONL records can omit inapplicable fields or use `null`.
+
+## `buffers.csv`
+
+One row per raw `buffer` event, sorted across nodes by `observed_us`, with
+untimestamped rows last. The MoQ writer and player measure different queues.
+
+| Field | Measurement |
+| --- | --- |
+| `source` | `app` for the MoQ file writer; `player` for the decoded-video queue. |
+| `node` | Node directory the exporter read the record from. |
+| `event` | Always `buffer`. |
+| `track` | Namespace-qualified media track. |
+| `observed_us` | Wall-clock time of the snapshot: when the writer emits its metric or when the player logs the queue under its lock. |
+| `stage` | `moq_output` at the client's cache-to-fMP4 writer; `decoded_playout` at the client's decoded-video queue. |
+| `reason` | Writer: `fragment_staged` after building a fragment, before writing it to the FIFO; `no_ready_object` on entering a state with no next object ready to drain. Player: `decoded` after enqueue, `startup` when the clock starts, `played`/`late_drop`/`catchup_drop` after dequeue, `rate_change` after a speed change, and `underrun`/`recovered` on underrun transitions. |
+| `ready_count` | Writer, `fragment_staged`: one for the staged object plus complete objects after it up to the first in-progress object, excluding canceled objects. Writer, `no_ready_object`: all complete cached objects after the output cursor, even beyond an in-progress object. Player: number of queued decoded frames, excluding the currently presented frame. |
+| `pacing_backlog_objects` | Writer's count after the staged object (`ready_count - 1`), logged only with opt-in fMP4 timestamp pacing. |
+| `pacing_factor` | Writer's multiplier for the estimated fMP4 sample duration when timestamp pacing is enabled; does not control write timing. |
+| `playhead_us` | Player's media position on its playout clock; before startup, the first queued frame's presentation timestamp. |
+| `contiguous_ready_us` | Media time covered from the playhead by the current frame and adjacent decoded frames, stopping at a timestamp gap beyond the player's tolerance. |
+| `startup_target_us` | Contiguous media required before starting. `live` uses zero but still requires one decoded frame. |
+| `playback_rate_pct` | Player clock rate: `100` for 1× or `103` for 1.03×. |
+| `estimated_live_lag_us` | `low-latency` after startup only: inferred live position minus playhead, using the fastest observed decode arrival and an assumed 1× source clock. Not an absolute end-to-end delay. |
+| `underrun` | Player's current underrun flag. `fixed` and `low-latency` detect empty contiguous coverage; `live` detects an empty queue with no frame still active. |
+
+## `frames.csv`
+
+One row per server video encoder packet (`enc_post`), in encoder-record order.
+The exporter joins encoder to pre-mux by track and packet sequence, requiring
+equal payload sizes. It joins pre-mux to publisher ingest by track, payload
+size, and exact DTS after applying a constant shift. The shift must have a
+unique best fit supported by at least two mux packets. It joins ingest to
+client cache/output by track, group, and object ID, then output to player by
+track and exact payload byte offset in the client's fMP4 stream.
+
+| Field | Measurement |
+| --- | --- |
+| `track` | Source track name. |
+| `source_seq` | FFmpeg encoder packet sequence number. |
+| `timebase_num`, `timebase_den` | Encoder packet time base; one tick is `timebase_num / timebase_den` seconds. |
+| `pts`, `dts` | Encoder packet presentation and decode timestamps, in encoder ticks. |
+| `payload_bytes` | Encoder packet size in bytes, excluding MP4 and network framing. |
+| `source_keyframe` | FFmpeg encoder packet's keyframe flag. |
+| `keyframe` | Sync-sample flag reported by the publisher's fMP4 demuxer. |
+| `encoded_us` | Server collector receives the FFmpeg post-encode stats line; not source capture time. |
+| `mux_us` | Server collector receives the matching FFmpeg pre-mux stats line; not completion of the MP4 write. |
+| `group_id`, `object_id` | MoQ location assigned or attempted by the publisher for this sample. |
+| `ingest_us` | Publisher's metric after demuxing the sample and attempting to insert it in the local MoQ cache. |
+| `source_dts_ticks`, `source_duration_ticks` | Decode timestamp and sample duration as read from the publisher's input MP4, in source ticks. |
+| `source_timescale` | Publisher input MP4 track timescale, in ticks per second. |
+| `accepted` | Whether the publisher inserted the sample into its local cache. |
+| `dts_shift_num`, `dts_shift_den` | Exact rational offset in seconds added to the pre-mux DTS (converted to seconds) to match the publisher's demuxed DTS. |
+| `cache_ready_us` | Client MoQ application observes the object become complete in its local cache, if uniquely matched. |
+| `cache_status` | `ready`, `missing`, or `ambiguous` when there are one, zero, or multiple client `cache_ready` events for the object. Independent of the final join status. |
+| `output_staged_us` | Client MoQ application has constructed the output fragment in memory. |
+| `fifo_written_us` | Client MoQ application has written the entire staged fragment to the FIFO; not the reader's arrival time. |
+| `fragment_seq` | Sequence number assigned by the client's fMP4 writer. |
+| `output_dts` | Decode timestamp written to the client's fragment (`tfdt`), in output ticks. |
+| `output_timescale` | Client fMP4 track timescale, in ticks per second. |
+| `declared_duration_ticks` | Duration written in the client fMP4 sample, in output ticks. Estimated from consecutive source decode timestamps (zero for the first sample), optionally scaled by writer timestamp pacing. |
+| `payload_byte_offset` | Zero-based offset of the compressed sample payload from the start of the client fMP4 byte stream, including preceding container bytes. |
+| `decoded_ready_us` | Client player obtains the decoded frame from FFmpeg, before enqueue or any wait for queue space. |
+| `playout_due_us` | Client player's scheduled presentation time. For a `live` frame actually played, it is no earlier than decode readiness. |
+| `played_us` | Client player consumes the frame for headless presentation; no display or scan-out is measured. Blank for drops. |
+| `media_pts_us` | Client decoder's best-effort presentation timestamp converted to media microseconds. |
+| `duration_us` | Duration used by the player, from the decoded frame or the nominal frame rate if the duration is absent or too large. |
+| `latency_us` | `played_us - encoded_us`: server encoder-stat observation to headless presentation. |
+| `playout_lateness_us` | `played_us - playout_due_us`: presentation time minus the player's deadline. |
+| `played_interval_us` | Elapsed wall time between adjacent played source packets eligible for jitter measurement. |
+| `jitter_us` | `played_interval_us` minus the difference between the two scheduled presentation times. Only for consecutive source sequence numbers, both played, with increasing media and scheduled times and no intervening reported underrun. Signed; not packet-arrival jitter. |
+| `status` | Result of the join or the player's outcome, as listed below. |
+
+| `status` | Meaning |
+| --- | --- |
+| `mux_missing`, `mux_ambiguous` | Zero or multiple pre-mux records for the encoder packet's track and sequence. |
+| `mux_payload_mismatch` | The single pre-mux match has a different payload size. |
+| `shift_unresolved` | No uniquely supported pre-mux-to-ingest DTS shift for the track. |
+| `ingest_missing`, `ingest_ambiguous` | Zero or multiple publisher ingest records match the shifted DTS, track, and payload size. |
+| `ingest_rejected` | The matched publisher record reports that local cache insertion failed. |
+| `before_subscription` | No client cache-ready or output event, and the object precedes the only recorded accepted start boundary for the track. |
+| `output_missing`, `output_ambiguous` | No usable output byte offset, or output records repeat an event kind or disagree on the offset. |
+| `playout_missing`, `playout_ambiguous` | Zero or multiple player outcomes at the matched track and offset. A trailing frame beyond the measurement window can be missing. |
+| `played`, `late_drop`, `catchup_drop` | Player presented the decoded frame, missed its presentation window, or intentionally skipped it to catch up. |
+| `playout_unknown` | A matched player record did not specify an outcome. |
+
+Missing joins and drops are not counts of lost network packets.
+
+## `transport.csv`
+
+One row per selected MoQT qlog event or application cache/subscription
+event, sorted globally by `observed_us` with untimestamped rows last.
+
+| Field | Measurement |
+| --- | --- |
+| `source`, `node` | `qlog` or `app`, and the node directory where the record was logged. |
+| `peer` | Opposite node if exactly one reciprocal qlog is matched by its connection IDs. |
+| `event` | Qlog event name (see [qlogs](#qlogs)) or application `cache_ready`, `cache_rejected`, or `subscription` (see [app.jsonl](#nodeappjsonl)). |
+| `observed_us` | App metric emission time or qlog UTC reference plus relative event time, truncated to integer Unix microseconds. Blank when the qlog reference or event time is missing. |
+| `qlog_time`, `qlog_file` | Original relative qlog time in milliseconds and the input file's basename, including `.zst` when archived. |
+| `local_cid`, `peer_cid` | Local and remote QUIC connection IDs from the connection's correlation event. |
+| `hop_id` | Reciprocal connection's ID pair, sorted and joined with `\|`; blank without a unique peer. |
+| `direction` | `tx` for qlog header creation; `rx` for parsing or payload completion. |
+| `track` | App track name, or qlog track resolved by a unique alias mapping for the local connection and direction. |
+| `track_alias` | MoQT connection-local track alias, from the subgroup header or app subscription acceptance. |
+| `stream_id` | QUIC stream carrying the MoQT subgroup, scoped to a connection. |
+| `group_id`, `subgroup_id`, `object_id` | MoQT location fields. Qlog object rows inherit subgroup-header context; when the wire leaves the subgroup ID implicit, the first object ID fills it in if observed. App cache rows give group and object IDs only. |
+| `object_payload_length` | Payload length in bytes declared in a MoQT object header; not QUIC bytes transferred. |
+| `object_status` | Numeric MoQT status code carried by an object header without a payload. |
+| `outcome` | Not populated by the current transport events. |
+| `reason` | App cache rejection reason: `CacheFull` or `Mismatch`. |
+| `state`, `request_id` | App subscription transition and corresponding MoQT request ID, when assigned. |
+| `start_group_id`, `start_object_id` | Resolved start location recorded on app subscription acceptance. |
+
+## `summary.json`
+
+Written from `frames.csv` and `client/player.jsonl` by the LEO targets or
+when `summary.py` is run manually. The CLI writes one object per run and
+prints those objects as a JSON array.
+
+| Field | Measurement |
+| --- | --- |
+| `run` | Run directory as passed to the summary tool (usually `.` when generated by the testbed). |
+| `percentile_method` | Linear interpolation between sorted samples at index `(n - 1) * p`. |
+| `horizon_source` | `measurement`: time window comes from the player's single `measurement` event. |
+| `profile`, `target_us` | Copied from that player event. Historical runs keep the name they originally recorded. |
+| `tracks` | Object keyed by track name. Each value has the fields below. |
+
+| Per-track field | Measurement |
+| --- | --- |
+| `played_frames` | Raw `played` events with a presentation timestamp, whether joined or not. |
+| `late_drop`, `catchup_drop` | Raw player counts by drop outcome, whether joined or not. |
+| `source_rows`, `export_status_counts` | Number of encoder rows and the breakdown by `frames.csv` status. |
+| `join_coverage.joined_playout` | Rows with a `played` or drop outcome that agrees with a unique raw player event at an offset unique on both sides. |
+| `join_coverage.player_playout` | Number of raw player `playout` records, including drops. |
+| `join_coverage.source_fraction`, `join_coverage.player_fraction` | `joined_playout` divided by `source_rows` and by `player_playout`, respectively; `null` for a zero denominator. |
+| `encoder_to_play_us` | Distribution of `played_us - encoded_us` for joined played frames with nonnegative latency. |
+| `encoder_to_decoded_ready_us` | Distribution of `decoded_ready_us - encoded_us` for joined frames, including drops, with nonnegative latency. |
+| `nominal_frame_duration_us` | Median of positive player durations on joined rows, including drops; `null` when unavailable. |
+| `latency_outliers.threshold_us` | Median encoder-to-play latency plus `nominal_frame_duration_us`, or `null` if either is missing. |
+| `latency_outliers.count`, `latency_outliers.sample_count`, `latency_outliers.fraction` | Samples strictly above the threshold, total valid encoder-to-play samples, and their ratio. Count and fraction are `null` without a threshold. |
+| `playout_jitter_us`, `absolute_playout_jitter_us` | Distributions of signed `jitter_us` and its magnitude, using joined played rows with jitter available. |
+| `underrun.count`, `underrun.duration_us` | Number and total wall time of positive-length underruns from player buffer-state transitions, clipped to the measurement window. Startup buffering is excluded. |
+| `underrun.start_us`, `underrun.end_us` | Start (inclusive) and end (exclusive) of the player's measurement window, not of an individual underrun. |
+
+Each distribution contains `count` (sample count), `median` (p50), `p95`,
+and `p99`. Percentiles are `null` for an empty sample set. Only underrun
+intervals are explicitly clipped to the measurement window by the summary.
+
+## `server/source.jsonl`
+
+One record per FFmpeg packet-stat line, from two independent FIFO readers.
+Records from the two readers can interleave.
+
+| Field | Measurement |
+| --- | --- |
+| `track` | Source track name. |
+| `stage` | `enc_post` for FFmpeg's post-encode packet stats, or `mux_pre` for its pre-mux packet stats. |
+| `observed_us` | Server collector's wall-clock timestamp when it reads the stats line, before parsing it. |
+| `seq` | FFmpeg packet sequence at this stage. |
+| `timebase_num`, `timebase_den` | This stage's FFmpeg packet time base, in seconds per tick as a ratio. |
+| `pts`, `dts` | Packet presentation and decode timestamps at this stage, in that time base. |
+| `payload_bytes` | FFmpeg packet size at this stage in bytes. |
+| `keyframe` | Packet keyframe marker from FFmpeg, converted to a boolean. |
+
+## `<node>/app.jsonl`
+
+One record per MoQ application metric. Common fields are `event` (kind),
+`track` (namespace-qualified name), and `observed_us` (wall clock sampled
+at metric emission on that node). The file's directory identifies the node.
+
+| `event` | Where logged and additional fields |
+| --- | --- |
+| `ingest` | Producer, after an input fMP4 sample is demuxed and local cache insertion attempted. `group_id`, `object_id`: attempted MoQ location. `source_dts_ticks`, `source_duration_ticks`, `source_timescale`: input MP4 timing. `payload_bytes`: sample size. `keyframe`: input sync flag. `accepted`: insertion result. |
+| `subscription` | Receiving MoQ node, upon sending a subscription request, processing acceptance, or removing the subscription. `state`: `requested`, `accepted`, or `ended`. `request_id`: MoQT request ID, or `null` at end if unassigned. On acceptance only: `track_alias` and the resolved `start_group_id`, `start_object_id` (defaults to `(0, 0)` when no start resolves). |
+| `track_alias` | MoQ connection processing, on first observation of a track/alias/direction mapping for that connection. `local_cid`: local QUIC connection ID. `track_alias`: numeric MoQT alias. `direction`: `tx` for outgoing objects, `rx` for subscriptions. |
+| `cache_ready` | Receiving MoQ node, on transition to a complete cached object after a payload read or on receipt of a datagram or zero-payload object. `group_id`, `object_id`: completed location. This is separate from header parsing and packet receipt. |
+| `cache_rejected` | Receiving MoQ node, when object header or datagram insertion fails. `group_id`, `object_id`: attempted location. `reason`: `CacheFull` (no room) or `Mismatch` (conflicting object information at that location). |
+| `output_staged`, `fifo_written` | Client MoQ writer, after building a fragment or after finishing its FIFO write. Both carry `group_id`, `object_id`, `fragment_seq`, `payload_byte_offset`, `output_dts`, `output_timescale`, and `declared_duration_ticks` as defined in [frames.csv](#framescsv). |
+| `buffer` | Client MoQ writer's `moq_output` snapshot. Adds `stage`, `reason`, `ready_count`, `pacing_backlog_objects`, and `pacing_factor` as defined in [buffers.csv](#bufferscsv). Pacing fields are `null` when unused. |
+
+## `client/player.jsonl`
+
+One record per player event. The player runs its scheduler on the monotonic
+clock and maps timestamps to Unix microseconds using a wall-clock offset
+sampled at process start.
+
+| `event` | Fields and measurement point |
+| --- | --- |
+| `measurement` | Logged at playback startup, once per run. `start_us`, `end_us`: scheduled measurement bounds; `duration_us`: configured window length. `profile`: `fixed`, `low-latency`, or `live`; `target_us`: configured startup depth (also the lag target for `low-latency`). No `track` or `observed_us` on this event. |
+| `buffer` | Snapshot of the decoded queue. `track`, `observed_us`, `stage`, `reason`, `ready_count`, `playhead_us`, `contiguous_ready_us`, `startup_target_us`, `playback_rate_pct`, `estimated_live_lag_us` (when applicable), and `underrun` are defined in [buffers.csv](#bufferscsv). |
+| `playout` | One record per frame removed from the decoded queue. `track`; `observed_us`: time of the present/drop decision. `payload_byte_offset`: demuxed packet position carried through decode. `decoded_ready_us`, `playout_due_us`, `media_pts_us`, and `duration_us` are defined in [frames.csv](#framescsv). `outcome`: `played`, `late_drop`, or `catchup_drop`. `played_us` is present only for `played` and equals the decision timestamp. |
+
+## Qlogs
+
+`<node>/qlog/*.sqlog.zst` (or `*.qlog.zst`) preserve the raw per-connection
+qlog stream with lossless zstd compression. The exporter also accepts
+uncompressed inputs and streams decompression without extracting files.
+The raw files use sequential qlog records, not plain JSONL.
+
+| Record or field | Measurement |
+| --- | --- |
+| `file_schema`, `serialization_format`, `title`, `description`, `trace` | Qlog header identifies the format and trace; `trace.vantage_point` gives the connection role, and `trace.event_schemas` identifies the protocol schemas. |
+| `trace.common_fields.reference_time` | Clock reference; the exporter uses `wall_clock_time` as the UTC anchor for relative event times. |
+| `time`, `name`, `data` | Event time in milliseconds relative to the reference, event name, and protocol-specific data. QUIC/HTTP3 events are quiche qlog records and are not exported to these CSVs. |
+| `moq_cli:connection_ids` | Logged once after QUIC establishment. `data.scid` and `data.peer_scid` are the local and peer connection IDs used to match reciprocal traces. |
+| `moqt:subgroup_header_created`, `moqt:subgroup_header_parsed` | Sender logs after queuing the header to the QUIC stream; receiver logs after parsing it. `data` has `stream_id`, `track_alias`, `group_id`, `subgroup_id` (nullable if implicit), and `publisher_priority` (optional wire priority). |
+| `moqt:subgroup_object_created`, `moqt:subgroup_object_parsed` | Sender logs after queuing the object header, receiver after parsing it; neither measures payload completion. `data` has `stream_id`, `object_id`, `object_payload_length`, `object_status`, `extension_headers_length` (encoded property bytes), and `extension_headers` (entries with `header_type` and either integer `header_value` or `header_length` and hex `payload.data`). Parsed records also give `group_id` and `subgroup_id`. |
+| `moqt:subgroup_object_received` | Receiver logs after reading the last payload bytes from the stream into MoQT, before application cache completion. `data` has `stream_id`, `group_id`, `subgroup_id`, and `object_id`. |
+
+## Run metadata
+
+| Artifact or field | Meaning |
+| --- | --- |
+| `run.json`: `experiment`, `timestamp` | NixNet's Nix store path for the run and its launch timestamp. |
+| `run.json`: `host.hostname`, `host.kernel`, `host.kernel_full`, `host.arch`, `host.load_avg` | Host name, kernel release and fuller `uname` description, architecture, and 1-, 5-, and 15-minute load averages at launch. |
+| `run.json`: `host.cpu.model`, `host.cpu.cores`, `host.cpu.governor`, `host.cpu.freq_khz`, `host.cpu.turbo_disabled` | Host CPU model, available logical CPU count, CPU 0 frequency governor and instantaneous frequency, and the Intel P-state no-turbo flag when available. |
+| `run.json`: `host.mem.total_mb`, `host.mem.transparent_hugepages` | Host memory in MiB and the active transparent huge pages mode at launch. |
+| `run.json`: `host.sysctl` | Host network sysctl snapshot, not per-node network configuration or packet measurements. |
+| `client/player-args` | NUL-delimited CLI arguments forwarded by the launcher, present only when player arguments were supplied. |
+
+Some NixNet versions can emit invalid JSON in `run.json` for sysctl values such
+as bare `00`. The measurement exporter and summary do not read this file.
