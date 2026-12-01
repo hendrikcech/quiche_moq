@@ -18,6 +18,17 @@ use tokio::time::timeout;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn raw_pair() -> (Session, Session) {
+    // Writes larger than the receive window must make progress in several steps.
+    let mut config = noq::TransportConfig::default();
+    config.stream_receive_window(16_u32.into());
+    let config = Arc::new(config);
+    raw_pair_with_config(config.clone(), config).await
+}
+
+async fn raw_pair_with_config(
+    client_transport: Arc<noq::TransportConfig>,
+    server_transport: Arc<noq::TransportConfig>,
+) -> (Session, Session) {
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = cert.der().clone();
@@ -25,14 +36,10 @@ async fn raw_pair() -> (Session, Session) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
 
-    // Writes larger than the receive window must make progress in several steps.
-    let mut config = noq::TransportConfig::default();
-    config.stream_receive_window(16_u32.into());
-    let config = Arc::new(config);
     let mut server_config = noq::ServerConfig::with_single_cert(vec![cert], key.into()).unwrap();
-    server_config.transport_config(config.clone());
+    server_config.transport_config(server_transport);
     let mut client_config = noq::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-    client_config.transport_config(config);
+    client_config.transport_config(client_transport);
 
     let addr = "127.0.0.1:0".parse().unwrap();
     let server = noq::Endpoint::server(server_config, addr).unwrap();
@@ -48,6 +55,52 @@ async fn raw_pair() -> (Session, Session) {
     .expect("raw QUIC handshake timed out");
 
     (Session::raw(client.unwrap()), Session::raw(server.unwrap()))
+}
+
+#[tokio::test]
+async fn datagrams_wake_receiver_and_drop_on_backpressure() {
+    let mut client_config = noq::TransportConfig::default();
+    client_config.datagram_send_buffer_size(256);
+    let (client, server) = raw_pair_with_config(Arc::new(client_config), Arc::default()).await;
+    let (mut client, _) = NoqTransport::new(ConnectParams::new(client, false));
+    let (mut server, wake) = NoqTransport::new(ConnectParams::new(server, true));
+
+    assert!(server.recv_datagram().is_none());
+    assert!(matches!(
+        client.send_datagram(&vec![0; client.session().max_datagram_size() + 1]),
+        Err(StreamError::Done)
+    ));
+    assert!(matches!(
+        client.send_datagram(&[0; 257]),
+        Err(StreamError::Done)
+    ));
+    // No yield on this current-thread runtime: the accepted datagram still fills the send queue.
+    let first = vec![1; 200];
+    client.send_datagram(&first).unwrap();
+    assert!(matches!(
+        client.send_datagram(&[2; 200]),
+        Err(StreamError::Done)
+    ));
+    timeout(TIMEOUT, wake.notified())
+        .await
+        .expect("datagram did not wake the driver");
+    assert_eq!(server.recv_datagram(), Some(first));
+    assert!(server.recv_datagram().is_none());
+}
+
+#[tokio::test]
+async fn datagrams_fail_when_either_endpoint_disables_them() {
+    let mut server_config = noq::TransportConfig::default();
+    server_config.datagram_receive_buffer_size(None);
+    let (client, server) = raw_pair_with_config(Arc::default(), Arc::new(server_config)).await;
+    let (mut client, _) = NoqTransport::new(ConnectParams::new(client, false));
+    let (mut server, _) = NoqTransport::new(ConnectParams::new(server, true));
+    for transport in [&mut client, &mut server] {
+        assert!(matches!(
+            transport.send_datagram(b"not supported"),
+            Err(StreamError::Failed)
+        ));
+    }
 }
 
 async fn loopback() -> ((NoqTransport, Notify), (NoqTransport, Notify)) {

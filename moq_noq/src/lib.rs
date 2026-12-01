@@ -8,10 +8,13 @@ use moq_core::{
 };
 use moq_core_async::{AsyncTransport, Notify};
 use std::{
+    any::Any,
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
 };
-use tokio::sync::{Notify as TaskNotify, watch};
+use tokio::sync::{Notify as TaskNotify, mpsc, watch};
+use web_transport_noq::{SessionError, WebTransportError, noq::SendDatagramError};
 use web_transport_trait::{Error as WtError, RecvStream, SendStream, Session};
 
 pub use web_transport_noq;
@@ -177,6 +180,7 @@ impl Shared {
 pub struct WebTransport<S: Session> {
     session: S,
     shared: Arc<Shared>,
+    datagrams: mpsc::Receiver<Bytes>,
     local_kind: usize,
     closed: bool,
 }
@@ -259,10 +263,17 @@ where
                 }
             });
         }
+        let (datagram_tx, datagrams) = mpsc::channel(64);
+        tokio::spawn(datagram_worker(
+            session.clone(),
+            shared.clone(),
+            datagram_tx,
+        ));
         (
             Self {
                 session,
                 shared,
+                datagrams,
                 local_kind,
                 closed: false,
             },
@@ -481,6 +492,37 @@ where
             .get(&id)
             .is_none_or(|st| st.send.as_ref().is_some_and(|send| send.fin_acked))
     }
+    fn send_datagram(&mut self, datagram: &[u8]) -> Result<(), StreamError> {
+        let max = self.session.max_datagram_size();
+        if max == 0 || *self.shared.cancel.borrow() {
+            return Err(StreamError::Failed);
+        }
+        if datagram.len() > max {
+            return Err(StreamError::Done);
+        }
+        let data = Bytes::copy_from_slice(datagram);
+        if let Some(session) =
+            (&self.session as &dyn Any).downcast_ref::<web_transport_noq::Session>()
+        {
+            // Poll once: noq's immediate send can evict older datagrams instead of rejecting this one.
+            let send = std::pin::pin!(session.send_datagram_wait(data));
+            match send.poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(Ok(())) => Ok(()),
+                Poll::Pending
+                | Poll::Ready(Err(SessionError::SendDatagramError(SendDatagramError::TooLarge))) => {
+                    Err(StreamError::Done)
+                }
+                Poll::Ready(Err(_)) => Err(StreamError::Failed),
+            }
+        } else {
+            self.session
+                .send_datagram(data)
+                .map_err(|_| StreamError::Failed)
+        }
+    }
+    fn recv_datagram(&mut self) -> Option<Vec<u8>> {
+        self.datagrams.try_recv().ok().map(Into::into)
+    }
     fn close_session(&mut self, code: SessionCloseCode, reason: &str) {
         if !self.closed {
             self.closed = true;
@@ -523,6 +565,35 @@ where
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+async fn datagram_worker<S: Session + Send + Sync>(
+    session: S,
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<Bytes>,
+) {
+    let mut cancel = shared.cancel.subscribe();
+    tokio::select! {
+        biased;
+        _ = cancelled(&mut cancel) => {},
+        _ = async {
+            // Leave excess datagrams in the transport's own bounded receive buffer.
+            while let Ok(permit) = tx.reserve().await {
+                match session.recv_datagram().await {
+                    Ok(datagram) => {
+                        permit.send(datagram);
+                        shared.wake.notify();
+                    }
+                    Err(e) if matches!(
+                        (&e as &dyn std::error::Error).downcast_ref::<SessionError>(),
+                        Some(SessionError::WebTransportError(WebTransportError::UnknownSession))
+                    ) => {}
+                    // The stream accept workers still report a connection failure.
+                    Err(_) => return,
+                }
+            }
+        } => {}
     }
 }
 

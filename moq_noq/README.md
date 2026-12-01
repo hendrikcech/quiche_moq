@@ -54,7 +54,10 @@ Dropping the adapter closes the session, including if another handle exists.
 - WT error codes are 32-bit. Unrepresentable codes are mapped to zero rather
   than truncated. Incremental scheduling and native qlog events are unavailable
   through the standard WT trait. STOP_SENDING error tombstones are bounded.
-  This adapter does not expose datagrams to MoQ.
+- Datagrams are unreliable. On noq, oversized datagrams or a full send buffer
+  drop the new datagram (`Done`); unavailable datagrams return `Failed`.
+  The adapter buffers up to 64 received datagrams before leaving further
+  buffering and drops to the underlying session.
 - The locked `web-transport-noq` 0.5.0 / `web-transport-proto` 0.7.0 pair uses
   legacy HTTP/3 WebTransport (`:protocol=webtransport`), not WebTransport
   draft 16 (`webtransport-h3`). It does not advertise draft 16 or accept a
@@ -76,7 +79,8 @@ cargo test --locked -p moq_noq
 ```
 
 The loopback tests cover raw QUIC streams, flow control, bounded send queues,
-FIN acknowledgment, STOP_SENDING, MoQT draft 14 setup and peer close, and
-MoQT draft 19 setup and SUBSCRIBE over noq-to-noq HTTP/3 WebTransport.
+FIN acknowledgment, STOP_SENDING, datagram send limits and receive wakeups,
+MoQT draft 14 setup and peer close, and MoQT draft 19 setup and SUBSCRIBE over
+noq-to-noq HTTP/3 WebTransport.
 A settings test checks the locked stack's draft-16 limitation. Stream-credit
 exhaustion and broader cancellation races still need coverage.

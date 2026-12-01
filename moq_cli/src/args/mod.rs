@@ -549,9 +549,6 @@ impl Args {
             {
                 return Err("--backend noq does not support quiche transport tuning, keylog, qlog, reconnect, ping or migration flags".into());
             }
-            if self.publish.iter().any(|arg| arg.datagram) {
-                return Err("--backend noq does not support object datagrams".into());
-            }
         }
         Ok(())
     }
@@ -619,12 +616,11 @@ fn noq_rejects_options_it_cannot_honor() {
         &["--connect", "moqt://localhost"],
         &["--max-pacing-rate", "1000"],
         &["--sigusr2", "migrate"],
-        &["--pub", "test--track#datagram"],
     ] {
         let args = Args::try_parse_from(["moq", "--backend", "noq"].into_iter().chain(options.iter().copied())).unwrap();
         assert!(args.validate().is_err(), "{options:?}");
     }
-    let args = Args::try_parse_from(["moq", "--backend", "noq", "--connect", "https://localhost#upstream", "--noq-insecure"]).unwrap();
+    let args = Args::try_parse_from(["moq", "--backend", "noq", "--connect", "https://localhost#upstream", "--noq-insecure", "--pub", "test--track#datagram"]).unwrap();
     assert_eq!(args.qlog_level, QlogLevelArg::Extra);
     assert!(args.validate().is_ok());
 }
