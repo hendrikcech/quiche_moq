@@ -34,9 +34,10 @@ def stop(proc):
 cmd = [sys.executable, str(Path(__file__).with_name("synthetic-input.py"))]
 with tempfile.TemporaryDirectory() as tmp:
     fifo, log, raw = (Path(tmp) / name for name in ("input.fifo", "events.jsonl", "frames.gray"))
+    stop_file = Path(tmp) / "render.stop"
     os.mkfifo(fifo)
     with raw.open("wb") as out:
-        renderer = subprocess.Popen([*cmd, "render", fifo, log], stdout=out)
+        renderer = subprocess.Popen([*cmd, "render", fifo, log, "--stop-file", stop_file], stdout=out)
         try:
             until(log, lambda events: len(events) >= 2)
             with fifo.open("wb", buffering=0) as writer:
@@ -58,7 +59,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert [e["frame_id"] for e in events] == list(range(1, len(events) + 1))
                 resumed = next(i for i, e in enumerate(events) if e["missed_ticks"] >= 4)
                 assert events[resumed + 1]["rendered_mono_us"] - events[resumed]["rendered_mono_us"] >= 8_000
-            assert raw.stat().st_size >= len(events) * 1280 * 720
+            stop_file.touch()
+            assert renderer.wait(timeout=3) == 0
+            assert raw.stat().st_size == len(rows(log)) * 1280 * 720
         finally:
             stop(renderer)
 
@@ -93,4 +96,4 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         stop(generator)
 
-print("Renderer FIFO buffering, persistent IDs, cadence recovery and finite probe lifetime verified")
+print("Renderer FIFO buffering, persistent IDs, cadence recovery, clean stop and finite probe lifetime verified")

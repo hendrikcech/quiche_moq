@@ -9,6 +9,7 @@ import struct
 import sys
 import time
 import zlib
+from pathlib import Path
 
 WIDTH, HEIGHT = 1280, 720
 FRAME_NS = 16_666_667
@@ -80,13 +81,13 @@ def write_event(log, **event):
     print(json.dumps(event, separators=(",", ":")), file=log)
 
 
-def render(path, log_path):
+def render(path, log_path, stop_file):
     with open_fifo(path, os.O_RDONLY, "rb") as fifo, open(log_path, "w", buffering=1) as log:
         frames = noise_frames()
         frame_id = probe_id = 0
         partial = b""
         deadline = time.monotonic_ns()
-        while True:
+        while stop_file is None or not stop_file.exists():
             sleep_until(deadline)
             now = time.monotonic_ns()
             missed = (now - deadline) // FRAME_NS
@@ -134,6 +135,7 @@ def main():
     renderer = commands.add_parser("render")
     renderer.add_argument("input_fifo")
     renderer.add_argument("render_jsonl")
+    renderer.add_argument("--stop-file", type=Path, help="stop between frames when this file appears")
     generator = commands.add_parser("probe")
     generator.add_argument("output_fifo")
     generator.add_argument("probes_jsonl")
@@ -142,7 +144,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "render":
-            render(args.input_fifo, args.render_jsonl)
+            render(args.input_fifo, args.render_jsonl, args.stop_file)
         else:
             if args.duration is not None and not 0 < args.duration <= 3600:
                 generator.error("--duration must be greater than zero and at most 3600 seconds")
