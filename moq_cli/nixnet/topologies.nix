@@ -30,7 +30,8 @@
     {
       to = "relay-leo";
       netem = {
-        extraArgs = [ "delay" "8ms" "4ms" "distribution" "normal" ];
+        # rate necessary to avoid overtaking (in-network reordering)
+        extraArgs = [ "delay" "8ms" "4ms" "distribution" "normal" "rate" "1gbit" ];
         loss.random.percent = 0.05;
       };
     }
