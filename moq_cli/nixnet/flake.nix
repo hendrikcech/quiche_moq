@@ -158,6 +158,23 @@
               relayPeers = builtins.listToAttrs (
                 lib.imap0 (i: link: lib.nameValuePair link.to (segment (i + 1)).right) (lib.init links)
               );
+              # Netem loss bursts advance per packet, so sparse ARP and QUIC retries
+              # can time out without sending enough packets to get through a startup burst.
+              warmup = lib.concatMapStrings (
+                link:
+                lib.optionalString (link.netem ? loss.state) ''
+                  # Resolve the veth peers without ARP, which backs off during a loss burst.
+                  read -r _ _ left_mac _ <<< "$(ip -n ${link.from} -br link show dev ${link.iface})"
+                  read -r _ _ right_mac _ <<< "$(ip -n ${link.to} -br link show dev ${link.iface})"
+                  ip -n ${link.from} neigh replace ${link.right} lladdr "$right_mac" nud permanent dev ${link.iface}
+                  ip -n ${link.to} neigh replace ${link.left} lladdr "$left_mac" nud permanent dev ${link.iface}
+                  # Advance the packet-based loss model in both directions before QUIC starts.
+                  ip netns exec ${link.from} ${pkgs.iputils}/bin/ping -nq -I ${link.iface} -c 1 -i 0.02 -w 5 ${link.right} || {
+                    echo "burst-loss link warm-up failed: ${link.from} -> ${link.to}" >&2
+                    exit 1
+                  }
+                ''
+              ) path;
               veths = builtins.listToAttrs (
                 map (
                   link:
@@ -371,7 +388,8 @@
                 jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/sv.mp4
                 jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/pv.mp4 /tmp/video-enc /tmp/video-mux
               ''
-              + (workload.postSetup or "");
+              + (workload.postSetup or "")
+              + network.warmup;
               scripts = workload.scripts or { };
               nodes = lib.recursiveUpdate network.nodes (
                 {
@@ -480,7 +498,13 @@
               network = mkNetwork [
                 {
                   to = "relay1";
-                  netem.delayMs = 8;
+                  netem = {
+                    delayMs = 8;
+                    loss.state = {
+                      p13 = 0.1;
+                      p31 = 10;
+                    };
+                  };
                 }
                 {
                   to = "relay2";
@@ -499,6 +523,11 @@
             in
             assert direct.veths == split.veths && sameNetwork;
             assert direct.veths.veth2.netem == { loss.random.percent = 0.05; };
+            assert lib.all (run: lib.hasInfix "ip -n client neigh replace 10.0.1.2" run.postSetup) [
+              direct
+              split
+            ];
+            assert !lib.hasInfix "ip -n relay1 neigh replace 10.0.2.2" split.postSetup;
             assert lib.all (node: direct.nodes.${node}.networking.interfaces.veth2.netem.extraArgs == jitter) [
               "relay1"
               "relay2"

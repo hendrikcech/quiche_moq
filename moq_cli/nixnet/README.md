@@ -223,6 +223,11 @@ unimpeded producer link is added automatically. The generator copies
 there. For custom delay in `extraArgs`, omit `delayMs` on that link. No node
 scripts or routes need to be copied.
 
+For links with `netem.loss.state`, setup installs static IPv4 neighbors and
+pings across the link until it receives a reply (up to five seconds). This
+clears initial packet-loss bursts before QUIC starts, without disabling loss
+or adding background traffic to the measurement.
+
 Each entry generates four targets:
 `measure-<name>-simplex-direct`, `measure-<name>-simplex-split`,
 `measure-<name>-duplex-direct`, and `measure-<name>-duplex-split`. There is no
