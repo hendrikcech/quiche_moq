@@ -66,24 +66,31 @@
             -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
             -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1'';
           muxOptions = "-movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4";
+          cacheDepth = 512;
           relayCommand = command: upstream: duplex: ''
             ${command} --listen 443 ${
               lib.optionalString (upstream != null)
                 "--connect 'https://${upstream}${lib.optionalString (!duplex) "#upstream"}'"
             } \
               --relay-namespace "tos--*" ${lib.optionalString duplex ''--relay-namespace "game--*"''} --sub "*" --pub "*" \
-              --cache-max-obj 1048576 --cache-avg-obj 65536 --cache-depth 64
+              --cache-max-obj 1048576 --cache-avg-obj 65536 --cache-depth ${toString cacheDepth}
           '';
           smoke = import ./smoke.nix {
             inherit
               pkgs
+              cacheDepth
               movieOptions
               muxOptions
               relayCommand
               ;
           };
           multipath = import ./multipath.nix {
-            inherit pkgs runExperiment relayCommand;
+            inherit
+              pkgs
+              cacheDepth
+              runExperiment
+              relayCommand
+              ;
             base = smoke "noq" moqPackages.moq-cli;
             multipathMoq = moqPackages.moq-cli-multipath;
           };
@@ -338,7 +345,7 @@
                   origin.scripts.main.exec = relay null;
                   client.scripts = {
                     moq.exec = metricsEnv + ''
-                      exec moq --backend quiche --connect https://${clientPeer} --cache-depth 128 \
+                      exec moq --backend quiche --connect https://${clientPeer} --cache-depth ${toString cacheDepth} \
                         --sub "tos--video#filter=next-group-start" \
                         --out "tos--video#file=/tmp/sv.mp4" ${workload.clientMoqArgs or ""}
                     '';
@@ -358,7 +365,7 @@
                       # The jail launcher can exit before MoQ finishes flushing its qlog.
                       trap ':' INT TERM
                       trap 'touch .moq-done' EXIT
-                      moq --backend quiche --connect https://${network.originLocal} --pub tos --cache-depth 128 \
+                      moq --backend quiche --connect https://${network.originLocal} --pub tos --cache-depth ${toString cacheDepth} \
                         --pub "tos--video#passive" \
                         --in "tos--video#file=/tmp/pv.mp4" ${workload.serverMoqArgs or ""}
                     '';

@@ -1,5 +1,6 @@
 {
   pkgs,
+  cacheDepth,
   movieOptions,
   muxOptions,
   relayCommand,
@@ -31,7 +32,7 @@ in
         await = true;
         exec = ''
           mkfifo /tmp/sv.mp4
-          ${command} --connect https://1.0.0.2 --cache-depth 128 \
+          ${command} --connect https://1.0.0.2 --cache-depth ${toString cacheDepth} \
             --sub "tos--video#filter=next-group-start" \
             --out "tos--video#file=/tmp/sv.mp4" &
           trap 'kill "$!" 2>/dev/null || true' EXIT
@@ -53,7 +54,7 @@ in
         ffmpeg -nostdin -y -v error -xerror \
           ${movieOptions} \
           ${muxOptions} &
-        moq --backend ${backend} --listen 443 --pub tos --cache-depth 128 \
+        moq --backend ${backend} --listen 443 --pub tos --cache-depth ${toString cacheDepth} \
           --pub "tos--video#passive" --in "tos--video#file=/tmp/pv.mp4"
       '';
     };

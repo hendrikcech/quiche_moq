@@ -1,5 +1,6 @@
 {
   pkgs,
+  cacheDepth,
   runExperiment,
   base,
   multipathMoq,
@@ -27,7 +28,7 @@ let
         scripts.main.exec = ''
           mkfifo /tmp/sv.mp4
           ${edgeMoq} --connect https://1.0.0.2 --bind 1.0.0.1:0 --additional-path 3.0.0.1:4443=3.0.0.2:443 \
-            --cache-depth 128 --sub "tos--video#filter=next-group-start" \
+            --cache-depth ${toString cacheDepth} --sub "tos--video#filter=next-group-start" \
             --out "tos--video#file=/tmp/sv.mp4" >/tmp/moq-subscriber.log 2>&1 &
           trap 'kill "$!" 2>/dev/null || true; wait "$!" 2>/dev/null || true; cat /tmp/moq-subscriber.log' EXIT
           timeout 30s ffmpeg -nostdin -v error -xerror -abort_on empty_output_stream \

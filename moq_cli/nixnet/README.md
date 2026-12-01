@@ -128,9 +128,12 @@ hash-pinned 1920-pixel Tears of Steel movie, looping at the end. The producer
 publishes only video, re-encoded as H.264 at its native resolution and frame
 rate, with a maximum keyframe interval of 20 frames and no B-frames.
 FFmpeg flushes one MP4 fragment per frame, without waiting for a keyframe.
-Encoder and cache settings are the same in both modes. Choose the same
-playback profile and target when comparing them. No bandwidth cap or variable
-delay is added. Link impairments use NixNet's declarative netem settings.
+Encoder and cache settings are the same in both modes. The shared `cacheDepth`
+in [`flake.nix`](flake.nix) sets all NixNet MoQ caches to 512 objects per track
+(about 8.5 seconds of 60 fps video, if the payload buffer fits). Choose the
+same playback profile and target when comparing modes. No bandwidth cap or
+variable delay is added to the LEO topology. Link impairments use NixNet's
+declarative netem settings.
 
 Each run plays for 10 seconds and writes a fresh `moq-measure-leo-simplex-direct-00`
 or `moq-measure-leo-simplex-split-00` directory under `moq_cli/nixnet/results/`,
