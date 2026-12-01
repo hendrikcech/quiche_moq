@@ -148,6 +148,13 @@
               clientNeighbor = (segment 0).right;
               originAddress = (segment (count - 1)).right;
               originLocal = (segment count).left;
+              physicalConnections = map (link: {
+                nodes = [
+                  link.to
+                  link.from
+                ];
+                physical_links = [ "${link.to}--${link.from}" ];
+              }) (lib.reverseList segments);
               relayPeers = builtins.listToAttrs (
                 lib.imap0 (i: link: lib.nameValuePair link.to (segment (i + 1)).right) (lib.init links)
               );
@@ -295,12 +302,37 @@
               '';
             };
           };
+          reportScripts = pkgs.runCommand "moq-measure-reporting" { } ''
+            mkdir -p "$out"
+            cp ${./connections.py} "$out/connections.py"
+            cp ${./export.py} "$out/export.py"
+            cp ${./summary.py} "$out/summary.py"
+          '';
           measurement =
             name: network: split: duplex:
             let
               workload = if duplex then duplexWorkload else simplexWorkload;
               clientPeer = if split then network.clientNeighbor else network.originAddress;
               relay = upstream: metricsEnv + relayCommand "exec moq --backend quiche" upstream duplex;
+              topology = pkgs.writeText "topology.json" (
+                builtins.toJSON {
+                  shared_clock = true;
+                  connections =
+                    if split then
+                      network.physicalConnections
+                    else
+                      [
+                        (lib.head network.physicalConnections)
+                        {
+                          nodes = [
+                            "origin"
+                            "client"
+                          ];
+                          physical_links = lib.concatMap (c: c.physical_links) (lib.tail network.physicalConnections);
+                        }
+                      ];
+                }
+              );
             in
             {
               inherit name;
@@ -328,8 +360,9 @@
                     zstd -q --rm -- "$qlog"
                   fi
                 done
-                ${pkgs.python3}/bin/python3 ${./export.py} .
-                ${pkgs.python3}/bin/python3 ${./summary.py} .
+                cp ${topology} topology.json
+                ${pkgs.python3}/bin/python3 ${reportScripts}/export.py .
+                ${pkgs.python3}/bin/python3 ${reportScripts}/summary.py .
               '';
               postSetup = ''
                 if (( $# )); then

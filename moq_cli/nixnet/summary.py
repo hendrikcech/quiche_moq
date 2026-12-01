@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize export.py's frames.csv and client/player.jsonl, separately by track.
+"""Summarize playback, duplex probes and the raw per-connection logs.
 
 Times are microseconds unless named otherwise. Percentiles use linear
 interpolation at (n - 1) * p.
@@ -22,23 +22,10 @@ from fractions import Fraction
 from pathlib import Path
 from statistics import median
 
+from connections import distribution, percentile, report
+
 
 PROBE_DEADLINE_US = 50_000
-
-
-def percentile(values, fraction):
-    values = sorted(values)
-    if not values:
-        return None
-    position = (len(values) - 1) * fraction
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    return values[lower] + (values[upper] - values[lower]) * (position - lower)
-
-
-def distribution(values):
-    return dict(count=len(values), median=percentile(values, .5),
-                p95=percentile(values, .95), p99=percentile(values, .99))
 
 
 def number(row, key):
@@ -296,9 +283,10 @@ def summarize(root):
             **source_stats(frames))
     result = dict(run=str(root), percentile_method="linear (n-1)*p",
                   horizon_source="measurement", profile=measurements[0].get("profile"),
-                  target_us=measurements[0].get("target_us"), tracks=tracks)
+                  target_us=measurements[0].get("target_us"), tracks=tracks,
+                  moq_connections=report(root, horizon))
     if (root / "client/probes.jsonl").exists():
-        result["synthetic_duplex"] = summarize_probes(root, events)
+        result["duplex"] = summarize_probes(root, events)
     return result
 
 

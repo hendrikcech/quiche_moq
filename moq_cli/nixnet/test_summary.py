@@ -56,7 +56,7 @@ class SummaryTest(unittest.TestCase):
             root = Path(directory)
             fixture(root)
             result = summarize(root)
-            self.assertNotIn("synthetic_duplex", result)
+            self.assertNotIn("duplex", result)
             self.assertFalse((root / "probes.csv").exists())
             tracks = result["tracks"]
         self.assertEqual(set(tracks), {"video"})
@@ -154,7 +154,9 @@ class SummaryTest(unittest.TestCase):
                 play(40, 1, 66_000), play(30, 1, 65_000, "catchup_drop"),
                 play(40, 4, 80_000, "late_drop"), play(None, 4, 85_000), play(999, 4, 87_000),
                 play(80, 8, -1)])
-            duplex = summarize(root)["synthetic_duplex"]
+            result = summarize(root)
+            self.assertNotIn("synthetic_duplex", result)
+            duplex = result["duplex"]
             with (root / "probes.csv").open() as source:
                 rows = list(csv.DictReader(source))
         counts = dict(generated=10, admitted=8, submitted=7, received=6, received_on_time=2,

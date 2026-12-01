@@ -71,17 +71,7 @@ class ExportTest(unittest.TestCase):
             apps = {"server": ingests, "client": [], "relay": [], "relay2": []}
             apps["client"].append(dict(event="subscription", state="accepted", track=track,
                                        start_group_id=1, start_object_id=7))
-            probe = dict(track="game--input", group_id=0, object_id=0)
-            apps["client"].extend([
-                dict(probe, event="line_ingested", accepted=True, observed_us=1010, monotonic_us=10),
-                dict(probe, event="datagram_send", outcome="submitted", observed_us=1020, monotonic_us=20),
-                dict(probe, event="datagram_send", group_id=1, outcome="dropped", monotonic_us=21),
-            ])
-            apps["server"].append(dict(probe, event="datagram_received", observed_us=1030, monotonic_us=30))
-            apps["relay"].extend([
-                dict(event="subscription", observed_us=1767323045125000),
-                dict(event="buffer", observed_us=900),
-            ])
+            apps["relay"].append(dict(event="buffer", observed_us=900))
             apps["client"].append(dict(event="buffer", observed_us=1000))
             for i in (0, 1, 3):
                 apps["client"].extend([
@@ -131,33 +121,11 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(rows[4]["status"], "ingest_rejected")
             self.assertEqual(rows[4]["played_us"], "")
             self.assertEqual(rows[5]["status"], "before_subscription")
-            with (root / "transport.csv").open() as f:
-                rows = list(csv.DictReader(f))
-            times = [int(r["observed_us"]) if r["observed_us"] else float("inf") for r in rows]
-            self.assertEqual(times, sorted(times))
-            probes = [r for r in rows if r["track"] == "game--input"]
-            self.assertEqual([(r["node"], r["event"], r["observed_us"], r["monotonic_us"],
-                               r["accepted"], r["outcome"]) for r in probes],
-                             [("client", "line_ingested", "1010", "10", "True", ""),
-                              ("client", "datagram_send", "1020", "20", "", "submitted"),
-                              ("server", "datagram_received", "1030", "30", "", ""),
-                              ("client", "datagram_send", "", "21", "", "dropped")])
-            between = next(i for i, r in enumerate(rows) if r["node"] == "relay" and r["source"] == "app")
-            self.assertEqual([r["source"] for r in rows[between - 1:between + 2]], ["qlog", "app", "qlog"])
+            self.assertFalse((root / "transport.csv").exists())
             with (root / "buffers.csv").open() as f:
                 self.assertEqual([(r["observed_us"], r["node"], r["source"]) for r in csv.DictReader(f)],
                                  [("900", "relay", "app"), ("950", "client", "player"),
                                   ("1000", "client", "app")])
-            objects = [r for r in rows if r["event"] in ("moqt:subgroup_object_created", "moqt:subgroup_object_parsed")]
-            self.assertEqual(len(objects), 6)
-            self.assertEqual(next(r["qlog_file"] for r in objects if r["local_cid"] == "tx0"),
-                             "tx0.qlog.zst")
-            self.assertEqual({r["hop_id"] for r in objects}, {"rx0|tx0", "rx1|tx1", "rx2|tx2"})
-            self.assertEqual({(r["stream_id"], r["track_alias"]) for r in objects}, {("4", "9"), ("8", "10"), ("12", "11")})
-            self.assertTrue(all(r["group_id"] == "1" and r["object_id"] == "7" and r["subgroup_id"] == "7" and r["track"] == track for r in objects))
-            headers = [r for r in rows if r["event"] in ("moqt:subgroup_header_created", "moqt:subgroup_header_parsed")]
-            self.assertTrue(all(r["subgroup_id"] == "7" and r["track"] == track for r in headers))
-            self.assertTrue(all(r["observed_us"] == ("" if r["local_cid"] == "rx2" else "1767323045125956") for r in objects))
             player_path = root / "client/player.jsonl"
             playback = [json.loads(line) for line in player_path.read_text().splitlines()]
             playback[1]["media_pts_us"] += 10

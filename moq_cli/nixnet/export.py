@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Export the raw measurement evidence; absent or ambiguous joins stay blank."""
 import csv
-import datetime
 import json
-import re
-import subprocess
 import sys
 from bisect import bisect_right
 from collections import defaultdict
-from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+
+from connections import validate_qlogs
 
 
 def jsonl(path):
@@ -34,37 +32,6 @@ def unique(items):
 def observed_time(row):
     timestamp = row.get("observed_us")
     return float("inf") if timestamp in (None, "") else timestamp
-
-
-def read_qlog(path):
-    def parse(lines):
-        return [json.loads(line, parse_float=Decimal)
-                for record in lines if (line := record.lstrip("\x1e").strip())]
-
-    if path.suffix == ".zst":
-        command = ["zstd", "-dc", "--", str(path)]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
-            records = parse(process.stdout)
-            if process.wait() != 0:
-                raise subprocess.CalledProcessError(process.returncode, command)
-            return records
-    with path.open() as source:
-        return parse(source)
-
-
-def qlog_reference(records):
-    for record in records:
-        reference = record.get("trace", {}).get("common_fields", {}).get("reference_time", {})
-        wall = reference.get("wall_clock_time") if isinstance(reference, dict) else None
-        if wall:
-            match = re.fullmatch(r"(.+?)(?:\.(\d+))?(?:Z|\+00:00)", wall)
-            if not match:
-                raise ValueError(f"invalid UTC qlog reference time: {wall}")
-            date, fraction = match.groups()
-            base = datetime.datetime.fromisoformat(date).replace(tzinfo=datetime.timezone.utc)
-            delta = base - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-            return Decimal(delta.days * 86400 + delta.seconds) * 1_000_000 + Decimal("0." + (fraction or "0")) * 1_000_000
-    return None
 
 
 def export(root):
@@ -207,78 +174,10 @@ def export(root):
             row["jitter_us"] = row["played_interval_us"] - (row["playout_due_us"] - prior["playout_due_us"])
         previous[track] = row
 
-    transport = []
-    buffers = []
-    for node, events in apps.items():
-        for event in events:
-            if event.get("event") == "buffer":
-                buffers.append(dict(event, node=node, source="app"))
-            elif event.get("event") in ("cache_ready", "cache_rejected", "subscription",
-                                        "line_ingested", "datagram_send", "datagram_received"):
-                transport.append(dict(event, node=node, source="app"))
-    for event in player:
-        if event.get("event") == "buffer":
-            buffers.append(dict(event, node="client", source="player"))
-
-    logs = []
-    for node in nodes:
-        for path in sorted((node / "qlog").glob("*")):
-            records = read_qlog(path)
-            ids = [r["data"] for r in records if r.get("name") == "moq_cli:connection_ids"]
-            logs.append((node.name, path.name, records, unique(ids)))
-    if not logs:
-        raise ValueError("no qlogs")
-    if {node.name for node in nodes} - {node for node, _, _, _ in logs}:
-        raise ValueError("missing node qlog")
-    if not any(r.get("name", "").startswith("moqt:subgroup_")
-               for _, _, records, _ in logs for r in records):
-        raise ValueError("no MoQT subgroup events in qlogs")
-    paired = {"tx": set(), "rx": set()}
-    for node, filename, records, ids in logs:
-        peers = [(n, ident) for n, _, _, ident in logs if ids and ident
-                 and ids.get("scid") == ident.get("peer_scid")
-                 and ids.get("peer_scid") == ident.get("scid") and n != node]
-        peer = unique(peers)
-        headers = {}
-        header_rows = {}
-        anchor = qlog_reference(records)
-        aliases = defaultdict(set)
-        for event in apps[node]:
-            if event.get("event") == "track_alias" and ids and event.get("local_cid") == ids.get("scid"):
-                aliases[(event.get("direction"), event.get("track_alias"))].add(event.get("track"))
-        for record in records:
-            name, data = record.get("name", ""), record.get("data", {})
-            if name in ("moqt:subgroup_header_created", "moqt:subgroup_header_parsed"):
-                headers[data.get("stream_id")] = dict(data)
-            if name in ("moqt:subgroup_header_created", "moqt:subgroup_header_parsed",
-                        "moqt:subgroup_object_created", "moqt:subgroup_object_parsed",
-                        "moqt:subgroup_object_received"):
-                stream_id = data.get("stream_id")
-                header = headers.get(stream_id, {})
-                if (header and header.get("subgroup_id") is None
-                        and name in ("moqt:subgroup_object_created", "moqt:subgroup_object_parsed")
-                        and data.get("object_id") is not None):
-                    header["subgroup_id"] = data["object_id"]
-                    if stream_id in header_rows:
-                        header_rows[stream_id]["subgroup_id"] = data["object_id"]
-                row = dict(header)
-                row.update({k: v for k, v in data.items() if k != "subgroup_id" or v is not None})
-                direction = "tx" if name.endswith("created") else "rx"
-                tracks = aliases[(direction, row.get("track_alias"))]
-                observed_us = int(anchor + Decimal(str(record["time"])) * 1000) if anchor is not None and record.get("time") is not None else ""
-                row.update(node=node, peer=peer[0] if peer else "", source="qlog",
-                           event=name, qlog_file=filename, qlog_time=record.get("time"),
-                           observed_us=observed_us,
-                           direction=direction, track=next(iter(tracks)) if len(tracks) == 1 else "",
-                           hop_id="|".join(sorted((ids["scid"], ids["peer_scid"]))) if ids and peer else "",
-                           local_cid=ids.get("scid") if ids else "",
-                           peer_cid=ids.get("peer_scid") if ids else "")
-                transport.append(row)
-                if name in ("moqt:subgroup_header_created", "moqt:subgroup_header_parsed"):
-                    header_rows[stream_id] = row
-                if (peer and name in ("moqt:subgroup_object_created", "moqt:subgroup_object_parsed")
-                        and all(row.get(k) is not None for k in ("track_alias", "stream_id", "group_id", "object_id"))):
-                    paired[direction].add(tuple(row[k] for k in ("hop_id", "track_alias", "stream_id", "group_id", "object_id")))
+    buffers = [dict(event, node=node, source="app") for node, events in apps.items()
+               for event in events if event.get("event") == "buffer"]
+    buffers.extend(dict(event, node="client", source="player") for event in player
+                   if event.get("event") == "buffer")
     write(root / "frames.csv", ["track", "source_seq", "timebase_num", "timebase_den", "pts", "dts",
           "payload_bytes", "source_keyframe", "keyframe", "encoded_us", "mux_us", "group_id", "object_id", "ingest_us",
           "source_dts_ticks", "source_duration_ticks", "source_timescale", "accepted", "dts_shift_num",
@@ -286,19 +185,13 @@ def export(root):
           "fragment_seq", "output_dts", "output_timescale", "declared_duration_ticks", "payload_byte_offset",
           "decoded_ready_us", "playout_due_us", "played_us", "media_pts_us", "duration_us",
           "latency_us", "playout_lateness_us", "played_interval_us", "jitter_us", "status"], frames)
-    transport.sort(key=observed_time)
     buffers.sort(key=observed_time)
-    write(root / "transport.csv", ["source", "node", "peer", "event", "observed_us", "monotonic_us", "qlog_time", "qlog_file",
-          "local_cid", "peer_cid", "hop_id", "direction", "track", "track_alias", "stream_id", "group_id", "subgroup_id",
-           "object_id", "object_payload_length", "object_status", "outcome", "accepted", "reason", "state",
-          "request_id", "start_group_id", "start_object_id"], transport)
     write(root / "buffers.csv", ["source", "node", "event", "track", "observed_us", "stage", "reason",
           "ready_count", "pacing_backlog_objects", "pacing_factor", "playhead_us", "contiguous_ready_us",
           "startup_target_us", "playback_rate_pct", "estimated_live_lag_us", "underrun"], buffers)
     if not any(row["status"] == "played" and row.get("played_us") is not None for row in frames):
         raise ValueError("incomplete measurement: no source packet joined to a played unit; see frames.csv")
-    if not paired["tx"] & paired["rx"]:
-        raise ValueError("incomplete measurement: no reciprocal MoQT object events paired; see transport.csv")
+    validate_qlogs(root, apps)
 
 
 if __name__ == "__main__":

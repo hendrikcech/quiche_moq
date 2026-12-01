@@ -101,33 +101,6 @@ track and exact payload byte offset in the client's fMP4 stream.
 
 Missing joins and drops are not counts of lost network packets.
 
-## `transport.csv`
-
-One row per selected MoQT qlog event or application cache/subscription/datagram
-event, sorted globally by `observed_us` with untimestamped rows last.
-
-| Field | Measurement |
-| --- | --- |
-| `source`, `node` | `qlog` or `app`, and the node directory where the record was logged. |
-| `peer` | Opposite node if exactly one reciprocal qlog is matched by its connection IDs. |
-| `event` | Qlog event name (see [qlogs](#qlogs)) or application `cache_ready`, `cache_rejected`, `subscription`, `line_ingested`, `datagram_send`, or `datagram_received` (see [app.jsonl](#nodeappjsonl)). |
-| `observed_us` | App metric emission time or qlog UTC reference plus relative event time, truncated to integer Unix microseconds. Blank when the qlog reference or event time is missing. |
-| `monotonic_us` | App metric emission on `CLOCK_MONOTONIC`, for line ingest and datagram events. Comparable across nodes only when they share the clock. |
-| `qlog_time`, `qlog_file` | Original relative qlog time in milliseconds and the input file's basename, including `.zst` when archived. |
-| `local_cid`, `peer_cid` | Local and remote QUIC connection IDs from the connection's correlation event. |
-| `hop_id` | Reciprocal connection's ID pair, sorted and joined with `\|`; blank without a unique peer. |
-| `direction` | `tx` for qlog header creation; `rx` for parsing or payload completion. |
-| `track` | App track name, or qlog track resolved by a unique alias mapping for the local connection and direction. |
-| `track_alias` | MoQT connection-local track alias, from the subgroup header or app subscription acceptance. |
-| `stream_id` | QUIC stream carrying the MoQT subgroup, scoped to a connection. |
-| `group_id`, `subgroup_id`, `object_id` | MoQT location fields. Qlog object rows inherit subgroup-header context; when the wire leaves the subgroup ID implicit, the first object ID fills it in if observed. App cache rows give group and object IDs only. |
-| `object_payload_length` | Payload length in bytes declared in a MoQT object header; not QUIC bytes transferred. |
-| `object_status` | Numeric MoQT status code carried by an object header without a payload. |
-| `outcome`, `accepted` | Datagram send result (`submitted` or `dropped`), and line admission result, respectively. |
-| `reason` | App cache rejection (`CacheFull` or `Mismatch`) or datagram send error. |
-| `state`, `request_id` | App subscription transition and corresponding MoQT request ID, when assigned. |
-| `start_group_id`, `start_object_id` | Resolved start location recorded on app subscription acceptance. |
-
 ## `summary.json`
 
 Written from `frames.csv` and `client/player.jsonl` by the direct and split targets or
@@ -141,6 +114,8 @@ prints those objects as a JSON array.
 | `horizon_source` | `measurement`: time window comes from the player's single `measurement` event. |
 | `profile`, `target_us` | Copied from that player event. Historical runs keep the name they originally recorded. |
 | `tracks` | Object keyed by track name. Each value has the fields below. |
+| `moq_connections` | Per-connection and per-direction report from raw qlogs and application events, described below. |
+| `duplex` | End-to-end synthetic input and reaction metrics, present only for duplex workloads. |
 
 | Per-track field | Measurement |
 | --- | --- |
@@ -164,6 +139,40 @@ prints those objects as a JSON array.
 Each distribution contains `count` (sample count), `median` (p50), `p95`,
 and `p99`. Percentiles are `null` for an empty sample set. Only underrun
 intervals are explicitly clipped to the measurement window by the summary.
+
+### `moq_connections`
+
+`scope` is `full_trace`: counts include startup and teardown. `player_window`
+gives `start_unix_us` and `end_unix_us` for reference, not as a filter.
+`connections` contains reciprocal CID pairs in producer-to-subscriber order.
+`unpaired_traces` lists qlogs without a unique reciprocal match, and
+`missing_connections` lists expected node pairs from the topology with no
+matched trace. `null` means unavailable evidence, not an observed zero.
+
+| Connection field | Measurement |
+| --- | --- |
+| `id`, `role`, `physical_links` | Run-local connection name, `producer_local` (`server`–`origin`) or `measured_path`, and underlying links from `topology.json`. `physical_links` is `null` on older runs without the manifest. Direct spans the entire impaired path in one connection; split has one connection per link. |
+| `endpoints`, `trace_pairing` | Node, local and peer CID, relative qlog path, and the qlog reference and last recorded timestamp in Unix microseconds where available. Pairs are matched only by reciprocal CIDs. |
+| `directions` | One entry each way, with `from`, `to`, `quic`, and `tracks`. `unattributed_subgroup_streams` counts observed streams without a unique track mapping. |
+
+| `quic` field | Measurement |
+| --- | --- |
+| `packets_sent`, `packets_not_observed_at_peer`, `packets_reordered_at_peer` | Distinct numbered sends, sends without a peer receive record, and matched receives below the highest packet number already seen in the same number space. Packet non-observation does not prove a link drop. |
+| `packets_declared_lost` | Sender's final `cf_lost_packets.total` from `quic:recovery_metrics_updated`; may include packets that arrived after a loss decision. |
+| `smoothed_rtt_us`, `congestion_window_bytes` | Distributions of qlog samples, not time-weighted; include startup samples. |
+| `repeated_stream_bytes` | STREAM bytes whose offsets overlap previously logged sends on the same connection, direction and stream. Counts each repeated transmission, including probes or spurious repeats, not physical packet losses or exact object payload bytes. |
+
+| `tracks.<track>` field | Measurement |
+| --- | --- |
+| `delivery` | `subgroup_stream` for reliable video or `datagram` for input. A subgroup stream's track is resolved using the connection-local, direction-specific aliases in the app logs. |
+| `logical_subgroups_sent`, `streams_opened` | Distinct group/subgroup pairs and distinct stream IDs with a sender subgroup header. More than one stream can carry a subgroup. The first object ID resolves an implicit subgroup ID when observed. |
+| `streams_with_fin_sent`, `streams_with_reset_sent`, `streams_with_stop_sending_received` | Distinct streams with the corresponding frame logged at the media sender. A FIN sent is not confirmation of delivery. |
+| `object_headers_queued`, `object_headers_parsed`, `object_payloads_completed` | Distinct object IDs per stream at sender header creation, receiver header parsing, and receiver payload completion respectively. Queuing a header is not sending it on the wire. |
+| `header_to_payload_complete_us` | Distribution for matched sender header and receiver completion records when a common clock is known and both qlogs have a clock reference. Includes sender queuing time. |
+| `repeated_stream_bytes`, `streams_with_repeated_bytes` | Same repeated bytes as in `quic`, restricted to the track, with a breakdown by stream and subgroup. |
+| `resets`, `stop_sending` | One record per observed stream and signal. Each includes the initiator, stream/group/subgroup IDs, first logged send time, reception evidence, raw error code and decoded WebTransport/MoQ code. A reset also lists queued objects whose headers were never parsed, and parsed objects without payload completion **on that stream**. It does not imply the object couldn't arrive on another stream. `local_cause` is `null`: the wire code does not identify a cache eviction or other local policy decision. |
+| `submitted`, `local_send_drops`, `received` | Datagram application event counts. Old logs without a connection ID are only used when the track and direction map to one local connection. |
+| `submitted_not_observed_at_peer`, `submission_to_receive_us` | Submitted datagram locations with no matching receiver event, and elapsed time between first submission and first receipt where a shared monotonic clock is known. Missing receipt is not a confirmed wire drop. |
 
 ## `server/source.jsonl`
 
@@ -241,7 +250,7 @@ monotonic timestamp is selected at each stage. Missing evidence stays blank.
 | `first_played_frame_id`, `first_played_mono_us` | First headlessly played frame carrying the probe ID with a matching render record, and its player monotonic time. |
 | `play_latency_us` | Generation to first matched headless play, blank if timestamps are missing or out of order; not input-to-photon latency. |
 
-### `summary.json`: `synthetic_duplex`
+### `summary.json`: `duplex`
 
 This object is present when `client/probes.jsonl` exists; the summary also
 requires the client and server app logs and `server/render.jsonl`.
@@ -269,7 +278,7 @@ The raw files use sequential qlog records, not plain JSONL.
 | --- | --- |
 | `file_schema`, `serialization_format`, `title`, `description`, `trace` | Qlog header identifies the format and trace; `trace.vantage_point` gives the connection role, and `trace.event_schemas` identifies the protocol schemas. |
 | `trace.common_fields.reference_time` | Clock reference; the exporter uses `wall_clock_time` as the UTC anchor for relative event times. |
-| `time`, `name`, `data` | Event time in milliseconds relative to the reference, event name, and protocol-specific data. QUIC/HTTP3 events are quiche qlog records and are not exported to these CSVs. |
+| `time`, `name`, `data` | Event time in milliseconds relative to the reference, event name, and protocol-specific data. QUIC packet and recovery events are used directly for the connection summary. |
 | `moq_cli:connection_ids` | Logged once after QUIC establishment. `data.scid` and `data.peer_scid` are the local and peer connection IDs used to match reciprocal traces. |
 | `moqt:subgroup_header_created`, `moqt:subgroup_header_parsed` | Sender logs after queuing the header to the QUIC stream; receiver logs after parsing it. `data` has `stream_id`, `track_alias`, `group_id`, `subgroup_id` (nullable if implicit), and `publisher_priority` (optional wire priority). |
 | `moqt:subgroup_object_created`, `moqt:subgroup_object_parsed` | Sender logs after queuing the object header, receiver after parsing it; neither measures payload completion. `data` has `stream_id`, `object_id`, `object_payload_length`, `object_status`, `extension_headers_length` (encoded property bytes), and `extension_headers` (entries with `header_type` and either integer `header_value` or `header_length` and hex `payload.data`). Parsed records also give `group_id` and `subgroup_id`. |
@@ -285,6 +294,7 @@ The raw files use sequential qlog records, not plain JSONL.
 | `run.json`: `host.mem.total_mb`, `host.mem.transparent_hugepages` | Host memory in MiB and the active transparent huge pages mode at launch. |
 | `run.json`: `host.sysctl` | Host network sysctl snapshot, not per-node network configuration or packet measurements. |
 | `client/player-args` | NUL-delimited CLI arguments forwarded by the launcher, present only when player arguments were supplied. |
+| `topology.json` | Expected MoQ connections, their underlying physical links, and whether the nodes share a clock. Generated from the NixNet configuration, not measured link statistics. |
 
 Some NixNet versions can emit invalid JSON in `run.json` for sysctl values such
 as bare `00`. The measurement exporter and summary do not read this file.

@@ -36,19 +36,14 @@ See [SCHEMA.md](SCHEMA.md) for the fields and measurement points of each artifac
 Each MoQ node has its own `app.jsonl` and `qlog/`; the client also has
 `player.jsonl`, and the server has `source.jsonl`, timestamped when the two
 FFmpeg video encoder/mux stats FIFOs are read. Qlogs are kept losslessly as `.zst`
-archives. The exporter reads both archived and plain qlogs, streaming
-decompressed records without writing unpacked files.
-`transport.csv` keeps the qlog-relative milliseconds as `qlog_time` and
-converts them to Unix microseconds using the qlog header's UTC wall-clock
-reference; without that reference `observed_us` is blank. `frames.csv` contains
-source encoder packets, including packets that could not be joined or played;
-`transport.csv` contains qlog MoQT records and separate application cache
-events, with peers matched only by reciprocal connection IDs; `buffers.csv`
-contains application and player buffer events. Both CSVs sort across hosts by
-`observed_us`, with untimestamped rows last. Relay nodes are discovered from the
-run directory. Absolute timestamp fields ending in `_us` are Unix
-microseconds; media offsets, durations, intervals, latency and jitter are
-microsecond values, not Unix timestamps.
+archives. The reports read archived and plain qlogs without unpacking them to
+disk. `frames.csv` contains source encoder packets, including packets that
+could not be joined or played. `buffers.csv` combines application and player
+queue events, sorted by `observed_us`. `summary.json` reads the qlogs directly
+and pairs connection endpoints by reciprocal QUIC connection IDs. It reports
+per-hop QUIC recovery, MoQ subgroup and object delivery, stream resets, and
+duplex datagrams. `topology.json` maps MoQ connections to physical links;
+archived runs without it can still be summarized.
 
 Source-to-ingest joins require matching payload sizes and a uniquely supported
 constant DTS shift (to account for a different MP4 timestamp origin).
@@ -63,8 +58,8 @@ with increasing scheduled and media timestamps and no player-reported
 underrun between them. Drops and underruns leave jitter blank. Trailing cached
 or written units can be `playout_missing` simply because they lie beyond the
 measurement horizon, not because they were lost.
-These observations do not reconstruct QUIC byte transfers; qlog,
-application and player evidence have different meanings.
+Playback joins are not QUIC byte transfers; qlog, application and player
+evidence have different meanings.
 
 ### Playback profiles
 
@@ -241,7 +236,7 @@ does not change the duplex input metric's fixed 50 ms reporting threshold.
 `nix flake check ./moq_cli/nixnet` from the repository root checks generated
 routes and relay placement for a two-relay chain.
 
-Offline checks: `python3 -m unittest -v test_export test_summary` and
+Offline checks: `python3 -m unittest -v test_export test_summary test_connections` and
 `python3 test-synthetic-input.py` from this directory.
 `test-measure-player.py /path/to/measure-player` additionally checks
 FIFO playback, packet offsets, adaptive profiles, and marker decoding after
