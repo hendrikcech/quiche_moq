@@ -11,6 +11,8 @@ durations, latency, and jitter in `_us` fields are microseconds, not Unix
 timestamps. Media ticks are converted using the accompanying time base or
 timescale. An empty CSV cell means not applicable, unavailable, or not joined;
 it is not zero. Raw JSONL records can omit inapplicable fields or use `null`.
+Fields named `monotonic_us` or ending in `_mono_us` instead use the monotonic
+clock; comparisons across nodes require a shared clock.
 
 ## `buffers.csv`
 
@@ -144,8 +146,8 @@ prints those objects as a JSON array.
 | `played_frames` | Raw `played` events with a presentation timestamp, whether joined or not. |
 | `late_drop`, `catchup_drop` | Raw player counts by drop outcome, whether joined or not. |
 | `source_rows`, `export_status_counts` | Number of encoder rows and the breakdown by `frames.csv` status. |
-| `source_bitrate` | Video payload bitrate before container or transport overhead. `media_duration_seconds` spans the encoder DTS range plus one median DTS interval for the last sample. `mean_bits_per_second` uses all encoder packet bytes. `full_second_buckets_bits_per_second` counts bits by DTS in each complete one-second media bucket starting at the first DTS. Player joins do not affect these values. |
-| `source_frame_size_bytes`, `source_keyframe_size_bytes` | Distributions of encoder packet sizes for all frames and for source keyframes. |
+| `source_bitrate` | Video payload bitrate before container or transport overhead. `media_duration_seconds` spans the encoder DTS range plus one median interval between distinct DTS values for the last sample. `mean_bits_per_second` uses all encoder packet bytes. `full_second_buckets_bits_per_second` counts bits by DTS in each complete one-second media bucket starting at the first DTS. If any source row lacks valid size or timing, or fewer than two distinct DTS values exist, duration and mean are `null` and buckets are empty. Player joins do not affect these values. |
+| `source_frame_size_bytes`, `source_keyframe_size_bytes` | Distributions of nonnegative encoder packet sizes for all frames and for source keyframes. Both fields and `source_bitrate` are omitted if no valid sizes exist. |
 | `join_coverage.joined_playout` | Rows with a `played` or drop outcome that agrees with a unique raw player event at an offset unique on both sides. |
 | `join_coverage.player_playout` | Number of raw player `playout` records, including drops. |
 | `join_coverage.source_fraction`, `join_coverage.player_fraction` | `joined_playout` divided by `source_rows` and by `player_playout`, respectively; `null` for a zero denominator. |
@@ -214,18 +216,46 @@ sampled at process start.
 - `client/probes.jsonl`: `probe_id`, its zero-based `group_id`, and
   `generated_mono_us`, sampled just before submitting the ID to the local FIFO.
 - `server/render.jsonl`: `frame_id`, latest applied `probe_id` (zero before any
-  input), `rendered_mono_us`, and the number of skipped frame ticks since the
-  previous rendered frame.
-- `probes.csv`: one row per generated probe, joining local admission, datagram
-  submission and first server receipt by MoQ object location, and render/playout
-  by exact probe ID. Missing evidence stays blank. This is emitted by `summary.py`.
-- `summary.json` → `synthetic_duplex`: counts and distributions for the probe
-  stages. Delivery is on time at or below 50 ms from successful submission to
-  first server receipt. `submitted_on_time_fraction` divides confirmed
-  on-time receipts by all submitted probes, with unknown receipt timing
-  counted separately. Probe-to-playout starts at generation and measures
-  headless presentation, not input-to-photon. No arrival recorded by the end
-  does not prove a specific datagram was lost on the wire.
+  input), `rendered_mono_us` sampled after drawing the marker and before writing
+  the frame, and `missed_ticks` since the previous rendered frame.
+
+### `probes.csv`
+
+`summary.py` writes one row per generated probe when `client/probes.jsonl`
+exists. It joins application events on `game--input` by group and object
+location, and render/playout by exact probe ID. A played marker must match
+both `frame_id` and `probe_id` in a render record. The earliest event by
+monotonic timestamp is selected at each stage. Missing evidence stays blank.
+
+| Field | Measurement |
+| --- | --- |
+| `probe_id`, `group_id`, `object_id` | Generated ID and its MoQ location; object ID is always zero. |
+| `generated_mono_us` | Probe generation time before writing to the local FIFO. |
+| `ingested_mono_us`, `admitted` | First local line-ingest time and cache admission result. |
+| `send_outcome`, `send_mono_us` | First successful submission and its time, or first dropped send if no submission exists. |
+| `received`, `first_received_mono_us` | Whether a server datagram-receive event exists, and the time of its first occurrence. Receipt precedes cache insertion. |
+| `generation_to_first_receive_us`, `submission_to_first_receive_us` | Elapsed time to first receipt from generation and successful submission, respectively. Blank if either timestamp is missing or out of order. |
+| `received_on_time` | Whether submission-to-receipt is at most 50,000 µs; blank if that elapsed time is unavailable. |
+| `first_rendered_frame_id`, `first_rendered_mono_us` | First rendered frame carrying the probe ID and its render time. |
+| `first_played_frame_id`, `first_played_mono_us` | First headlessly played frame carrying the probe ID with a matching render record, and its player monotonic time. |
+| `play_latency_us` | Generation to first matched headless play, blank if timestamps are missing or out of order; not input-to-photon latency. |
+
+### `summary.json`: `synthetic_duplex`
+
+This object is present when `client/probes.jsonl` exists; the summary also
+requires the client and server app logs and `server/render.jsonl`.
+
+| Field | Measurement |
+| --- | --- |
+| `generated`, `admitted`, `submitted`, `received` | Counts of generated probes, successful local admissions, successful datagram submissions, and probes with a server receive event. |
+| `on_time_deadline_us` | Submission-to-receipt deadline, 50,000 µs. |
+| `received_on_time`, `received_late`, `received_timing_unknown` | Received probes with submission-to-receipt time at or below the deadline, above it, or unavailable, respectively. |
+| `submitted_on_time_fraction` | Confirmed on-time receipts divided by all submitted probes; `null` if none were submitted. Unknown receipt timing is not counted as on time. |
+| `local_unsent`, `submitted_not_received_by_run_end` | Probes neither submitted nor received, and submitted probes without a recorded receipt, respectively. No recorded arrival does not prove a specific datagram was lost on the wire. |
+| `rendered`, `received_not_rendered`, `played`, `rendered_not_played` | Counts of probes with a render time, received without a render time, matched to a played frame, and rendered without a matched played frame. A probe can be superseded before rendering or its frames may not be played. |
+| `renderer_missed_ticks` | Sum of `missed_ticks` across render records. |
+| `played_markers.matched`, `played_markers.invalid`, `played_markers.unmatched` | Played frame counts with a marker matching a render pair, missing or non-integer marker IDs, and integer IDs without a matching render pair. |
+| `generation_to_first_receive_us`, `submission_to_first_receive_us`, `generation_to_first_play_us` | Distributions of available nonnegative per-probe elapsed times; the last uses `play_latency_us`. |
 
 ## Qlogs
 
