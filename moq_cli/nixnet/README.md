@@ -1,5 +1,9 @@
 # Two-path MPQUIC smoke test
 
+The experiment definitions are in `experiments/`, media generation and
+playback tools are in `workloads/`, and result processing is in `reporting/`.
+Distributed runs live in `remote/`; generated run artifacts stay in `results/`.
+
 From the repository root on Linux with network namespace support, point Nix at
 a checkout of the **noq scheduler fork** (with the MinRTT and BLEST APIs):
 
@@ -93,7 +97,7 @@ standalone player is also available as `nix run ./moq_cli/nixnet#measure-player
 
 For offline checks and re-export, use Python and zstd from `nix develop
 ./moq_cli/nixnet` or install them locally. From the repository root, re-export
-a retained run with `python3 moq_cli/nixnet/export.py
+a retained run with `python3 moq_cli/nixnet/reporting/export.py
 moq_cli/nixnet/results/moq-measure-leo-simplex-direct-00`; raw inputs are never modified.
 
 ## Direct versus split relay
@@ -139,7 +143,7 @@ Smoke tests still play for two seconds.
 Compare retained runs, or regenerate summaries:
 
 ```sh
-python3 moq_cli/nixnet/summary.py \
+python3 moq_cli/nixnet/reporting/summary.py \
   moq_cli/nixnet/results/moq-measure-leo-simplex-direct-00 \
   moq_cli/nixnet/results/moq-measure-leo-simplex-split-00
 ```
@@ -387,9 +391,10 @@ probe-to-playback uses the client's monotonic clock.
 `nix flake check ./moq_cli/nixnet` from the repository root checks generated
 routes and relay placement for a two-relay chain.
 
-Offline checks: `python3 -m unittest -v test_clock_sync test_export test_summary test_connections` and
-`python3 test-synthetic-input.py` from this directory.
+Offline checks from this directory: `python3 -m unittest -v test_clock_sync`,
+`python3 -m unittest discover -v -s reporting`, and
+`python3 workloads/test-synthetic-input.py`.
 Check the distributed controller with `python3 -m unittest discover -s remote`.
-`test-measure-player.py /path/to/measure-player` additionally checks
+`python3 workloads/test-measure-player.py /path/to/measure-player` additionally checks
 FIFO playback, packet offsets, adaptive profiles, and marker decoding after
 H.264 encoding; it requires `ffmpeg` and `ffprobe` on `PATH`.

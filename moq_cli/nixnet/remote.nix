@@ -119,7 +119,7 @@ let
         port=$1
         cd -- "$scratch"
         mkfifo pv.mp4 video-raw video-enc video-mux input
-        python3 ${./collect.py} "$RUN_DIR/source.jsonl" video-enc video-mux \
+        python3 ${./workloads/collect.py} "$RUN_DIR/source.jsonl" video-enc video-mux \
           </dev/null >"$RUN_DIR/collector.log" 2>&1 &
         collector_pid=$!
         start_moq --listen "$port" --cache-depth ${toString workloads.cacheDepth} \
@@ -128,7 +128,7 @@ let
           ${lib.escapeShellArgs workloads.publisherDuplexArgs} \
           "game--input#file=input"
         wait_listener "$port"
-        python3 ${./synthetic-input.py} render input "$RUN_DIR/render.jsonl" \
+        python3 ${./workloads/synthetic-input.py} render input "$RUN_DIR/render.jsonl" \
           --stop-file "$RUN_DIR/.render-stop" >video-raw 2>"$RUN_DIR/renderer.log" </dev/null &
         renderer_pid=$!
         ffmpeg \
@@ -212,7 +212,7 @@ let
           fi
           sleep 0.02
         done
-        python3 ${./synthetic-input.py} probe input "$RUN_DIR/probes.jsonl" \
+        python3 ${./workloads/synthetic-input.py} probe input "$RUN_DIR/probes.jsonl" \
           --duration "$((DURATION - 2))" </dev/null >"$RUN_DIR/probe.log" 2>&1 &
         probe_pid=$!
         probe_done=0

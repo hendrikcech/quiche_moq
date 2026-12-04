@@ -24,7 +24,7 @@
             hash = "sha256-d3wRk7jsJRlIKJXtslt/GlvL7esGXzKUkbIKA51WYp8=";
             stripRoot = false; # The archive contains the movie without a wrapper directory.
           };
-          workloads = import ./workloads.nix { inherit lib tosVideoDir; };
+          workloads = import ./workloads/workloads.nix { inherit lib tosVideoDir; };
           runExperiment =
             withPlayer: experiment:
             let
@@ -74,7 +74,7 @@
             } \
               ${lib.escapeShellArgs (workloads.relayMoqArgs duplex)}
           '';
-          smoke = import ./smoke.nix {
+          smoke = import ./experiments/smoke.nix {
             inherit
               pkgs
               cacheDepth
@@ -83,7 +83,7 @@
               relayCommand
               ;
           };
-          multipath = import ./multipath.nix {
+          multipath = import ./experiments/multipath.nix {
             inherit
               pkgs
               cacheDepth
@@ -211,7 +211,7 @@
           player = pkgs.stdenv.mkDerivation {
             pname = "measure-player";
             version = "1";
-            src = ./measure-player.c;
+            src = ./workloads/measure-player.c;
             dontUnpack = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.ffmpeg-headless ];
@@ -272,7 +272,7 @@
                 fi
                 sleep 0.02
               done
-              python3 ${./synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (duration - 2)} &
+              python3 ${./workloads/synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (duration - 2)} &
               probe_pid=$!
               wait "$probe_pid"
               wait "$player_pid"
@@ -281,7 +281,7 @@
               touch .encoder-done
             '';
             serverScripts.renderer.exec = ''
-              exec python3 ${./synthetic-input.py} render /tmp/input render.jsonl \
+              exec python3 ${./workloads/synthetic-input.py} render /tmp/input render.jsonl \
                 --stop-file .render-stop > /tmp/video-raw
             '';
             postSetup = ''
@@ -328,9 +328,9 @@
           };
           reportScripts = pkgs.runCommand "moq-measure-reporting" { } ''
             mkdir -p "$out"
-            cp ${./connections.py} "$out/connections.py"
-            cp ${./export.py} "$out/export.py"
-            cp ${./summary.py} "$out/summary.py"
+            cp ${./reporting/connections.py} "$out/connections.py"
+            cp ${./reporting/export.py} "$out/export.py"
+            cp ${./reporting/summary.py} "$out/summary.py"
           '';
           measurement =
             name: network: split: duplex:
@@ -431,7 +431,7 @@
                     collect.exec = ''
                       # Drain the stats FIFOs to EOF even if the jail launcher is stopped.
                       trap "" INT TERM
-                      python3 ${./collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux
+                      python3 ${./workloads/collect.py} "$PWD/source.jsonl" /tmp/video-enc /tmp/video-mux
                       touch .stats-done
                     '';
                   };
@@ -474,7 +474,7 @@
                   "split"
                 ]
             )
-          ) (import ./topologies.nix);
+          ) (import ./experiments/topologies.nix);
         in
         {
           devShells.default = pkgs.mkShell {

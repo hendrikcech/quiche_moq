@@ -704,7 +704,7 @@ def measure(nodes, relays, seconds, flake_arg, mode="split", topology_name="cust
     if collection_errors:
         raise RuntimeError("measurement artifact collection failed")
     for script in ("export.py", "summary.py"):
-        command(sys.executable, "-B", NIXNET / script, directory, stdout=subprocess.DEVNULL)
+        command(sys.executable, "-B", NIXNET / "reporting" / script, directory, stdout=subprocess.DEVNULL)
     summary = json.loads((directory / "summary.json").read_text())
     received = summary["duplex"]["received"]
     if not received:

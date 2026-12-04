@@ -24,7 +24,7 @@ class ExportTest(unittest.TestCase):
             pipes = [root / str(i) for i in range(2)]
             for pipe in pipes:
                 os.mkfifo(pipe)
-            process = subprocess.Popen([sys.executable, str(Path(__file__).with_name("collect.py")),
+            process = subprocess.Popen([sys.executable, str(Path(__file__).parent.parent / "workloads" / "collect.py"),
                                         str(root / "source.jsonl"), *map(str, pipes)])
             opened = threading.Barrier(3)
             interrupted = threading.Barrier(3)
