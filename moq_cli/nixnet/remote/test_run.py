@@ -54,19 +54,43 @@ class RemoteRunTest(unittest.TestCase):
               patch.object(run, "topology_config", return_value=config)):
             path = Path(tmp) / "inventory.json"
             path.write_text(json.dumps(raw_nodes))
-            nodes, chain = run.inventory(path, "stl2_fra_sto_us")
+            nodes, chain = run.inventory("stl2_fra_sto_us", path)
+            wrong_nodes = {**raw_nodes, "relay-frankfurt": {
+                **raw_nodes["relay-frankfurt"], "region": "us-east-1"}}
+            path.write_text(json.dumps(wrong_nodes))
+            with self.assertRaisesRegex(ValueError, "nodes or regions do not match topology"):
+                run.inventory("stl2_fra_sto_us", path)
             path.write_text(json.dumps({
                 "nodes": {**raw_nodes, "client": {"role": "client", "ssh": "other-player"}},
                 "relay_chain": chain,
             }))
             with self.assertRaisesRegex(ValueError, "client does not match topology"):
-                run.inventory(path, "stl2_fra_sto_us")
+                run.inventory("stl2_fra_sto_us", path)
         self.assertEqual(chain, ["relay-stockholm", "relay-frankfurt"])
         self.assertEqual(nodes["client"]["ssh"], "player")
         self.assertEqual(nodes["client"]["clock_ssh"], "player-host")
 
     def test_topology_files_are_discovered(self):
         self.assertEqual(run.topology_names(), ["stl2_fra_sto", "stl2_fra_sto_us"])
+
+    def test_measure_requires_topology_even_with_inventory(self):
+        with (patch.object(sys, "argv", ["run", "measure", "--inventory", "inventory.json"]),
+              contextlib.redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(SystemExit) as error):
+            run.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--topology", stderr.getvalue())
+
+    def test_measure_passes_named_topology_and_inventory(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(run, "STATE", Path(tmp)),
+              patch.object(sys, "argv", ["run", "measure", "--topology", "stl2_fra_sto",
+                                         "--inventory", "inventory.json"]),
+              patch.object(run, "inventory", return_value=({}, [])) as inventory,
+              patch.object(run, "measure") as measure):
+            run.main()
+        inventory.assert_called_once_with("stl2_fra_sto", Path("inventory.json"))
+        measure.assert_called_once_with({}, [], 10, None, "split", "stl2_fra_sto")
 
     def test_controller_ssh_adds_new_host_keys_in_batch_mode(self):
         with patch.object(run, "command") as command:
@@ -301,7 +325,7 @@ class RemoteRunTest(unittest.TestCase):
               patch.object(run, "stage_all", side_effect=RuntimeError("staging failed")) as stage,
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(RuntimeError, "staging failed"):
-                run.measure(nodes, ["relay"], 10, None, "e2e")
+                run.measure(nodes, ["relay"], 10, None, "e2e", "stl2_fra_sto")
             topology_path, = Path(tmp).glob("results/*/topology.json")
             self.assertNotIn("forwarding", json.loads(topology_path.read_text()))
         clocks.assert_called_once_with(endpoints)

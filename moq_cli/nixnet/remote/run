@@ -178,17 +178,13 @@ def normalize_inventory(data):
     return nodes, relay_chain
 
 
-def inventory(path=None, topology=None):
+def inventory(topology, path=None):
     if path:
         data = json.loads(path.read_text())
     else:
-        if not topology:
-            raise ValueError("select a topology when reading local OpenTofu state")
         data = json.loads(tofu("output", "-json", "inventory", topology=topology,
                                stdout=subprocess.PIPE,
                                text=True).stdout)
-    if not topology:
-        return normalize_inventory(data)
 
     config = topology_config(topology)
     if not isinstance(data, dict):
@@ -626,7 +622,7 @@ def topology_for(nodes, relays, mode):
     }
 
 
-def measure(nodes, relays, seconds, flake_arg, mode="split", topology_name="custom"):
+def measure(nodes, relays, seconds, flake_arg, mode, topology_name):
     hops = direct_hops(nodes, relays) if mode == "direct" else []
     flake = pinned_flake(flake_arg)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -722,7 +718,7 @@ def main():
     measure_parser = commands.add_parser("measure", help="run the distributed duplex experiment")
     measure_parser.add_argument("--inventory", type=Path,
                                 help="full JSON inventory or OpenTofu inventory output")
-    measure_parser.add_argument("--topology", choices=choices)
+    measure_parser.add_argument("--topology", choices=choices, required=True)
     measure_parser.add_argument("--flake", help="flake ref to pin in the store (default: this checkout)")
     measure_parser.add_argument("--seconds", type=int, default=10,
                                 help="measurement duration in seconds (default: 10)")
@@ -732,8 +728,6 @@ def main():
     destroy_parser.add_argument("--topology", choices=choices, required=True)
     args = parser.parse_args()
     if args.action == "measure":
-        if not (args.topology or args.inventory):
-            measure_parser.error("select --topology or provide --inventory")
         if not 4 <= args.seconds <= 300:
             measure_parser.error("--seconds must be between 4 and 300")
     try:
@@ -745,8 +739,8 @@ def main():
             if args.action == "create":
                 create(args.topology)
             elif args.action == "measure":
-                nodes, relays = inventory(args.inventory, args.topology)
-                measure(nodes, relays, args.seconds, args.flake, args.mode, args.topology or "custom")
+                nodes, relays = inventory(args.topology, args.inventory)
+                measure(nodes, relays, args.seconds, args.flake, args.mode, args.topology)
             else:
                 tofu("destroy",
                      f"-var-file={TOPOLOGIES / (args.topology + '.tfvars.json')}",

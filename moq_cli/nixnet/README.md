@@ -311,9 +311,9 @@ nix develop ./moq_cli/nixnet
 ./moq_cli/nixnet/remote/run measure --topology stl2_fra_sto --inventory ~/aws-inventory.json --mode e2e --seconds 10
 ```
 
-Omit `--inventory` when measuring from the provisioning checkout. Legacy
-inventory exports work with `--topology`; omit `--topology` for custom
-inventories to label the results `custom`. Each named topology has separate
+Omit `--inventory` when measuring from the provisioning checkout. An inventory
+supplies host addresses and must match the required `--topology`; legacy
+inventory exports are also supported. Each named topology has separate
 [local state](remote/tofu/README.md), which also documents migration from the
 old `cloud/aws` layout. To tear down a topology, use
 `./moq_cli/nixnet/remote/run destroy --topology stl2_fra_sto` (or `stl2_fra_sto_us`).
@@ -346,10 +346,11 @@ relay, use its direct UDP port instead of `8080`. Relays need systemd,
 `nftables`, `iproute2`, and a firewall that allows the forwarded traffic.
 Reapply setup if the upstream address or port changes.
 
-For custom hosts, provide a full inventory. `relay_chain` lists the relays
-from the publisher towards the client and is shared by all modes. Use `[]`
-and omit relay entries for a run with no intermediate nodes. The optional
-client entry defaults to `testbed-02-stl2`.
+For manually managed hosts, declare a matching topology and provide a full
+inventory. `relay_chain` lists the relays from the publisher towards the
+client and must match the topology. Use `[]` and omit relay entries for a
+topology with no intermediate nodes. The optional client entry is taken from
+the topology.
 `ssh` is the management target and `endpoint` is the IPv4 address or
 hostname MoQ peers connect to. Use `clock_ssh` if chrony is reachable
 through a different SSH endpoint on the same host. The runner samples `testbed-02-stl2`
