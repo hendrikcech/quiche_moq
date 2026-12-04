@@ -1,6 +1,6 @@
 {
-  # Each link starts at the previous node (initially client). The final
-  # destination is origin; the local origin–producer link is added separately.
+  # Each link starts at the previous node (initially client) and ends at the
+  # publisher.
   leo = [
     {
       to = "relay";
@@ -10,7 +10,7 @@
       };
     }
     {
-      to = "origin";
+      to = "server";
       netem.delayMs = 8;
     }
   ];
@@ -36,7 +36,7 @@
       };
     }
     {
-      to = "origin";
+      to = "server";
       netem.delayMs = 8;
     }
   ];

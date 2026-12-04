@@ -83,7 +83,11 @@ def first_events(events, id_key, time_key):
     return first
 
 
-def summarize_probes(root, player):
+def summarize_probes(root, player, topology=None):
+    topology = topology or {}
+    cloud_clock = topology.get("shared_clock") is False
+    receive_time_key = "observed_us" if cloud_clock else "monotonic_us"
+
     def app(node):
         return [event for event in jsonl(root / node / "app.jsonl")
                 if event.get("track") == "game--input" and event.get("object_id") == 0]
@@ -126,27 +130,39 @@ def summarize_probes(root, player):
         ingest = ingested.get(group, {})
         submission = submitted.get(group, {})
         send = submission or dropped.get(group, {})
-        arrival = received.get(group, {}).get("monotonic_us")
+        received_event = received.get(group, {})
+        arrival = received_event.get(receive_time_key)
         render = rendered.get(probe_id, {})
         play = played.get(probe_id, {})
-        submit_latency = elapsed(arrival, submission.get("monotonic_us"))
-        rows.append(dict(probe_id=probe_id, group_id=group, object_id=0, generated_mono_us=start,
-                         ingested_mono_us=ingest.get("monotonic_us"), admitted=ingest.get("accepted"),
-                         send_outcome=send.get("outcome"), send_mono_us=send.get("monotonic_us"),
-                         received=group in received, first_received_mono_us=arrival,
-                         generation_to_first_receive_us=elapsed(arrival, start),
-                         submission_to_first_receive_us=submit_latency,
-                         received_on_time=submit_latency <= PROBE_DEADLINE_US if submit_latency is not None else None,
-                         first_rendered_frame_id=render.get("frame_id"), first_rendered_mono_us=render.get("rendered_mono_us"),
-                         first_played_frame_id=play.get("frame_id"), first_played_mono_us=play.get("played_mono_us"),
-                         play_latency_us=elapsed(play.get("played_mono_us"), start)))
+        send_time = submission.get("observed_us" if cloud_clock else "monotonic_us")
+        submit_latency = elapsed(arrival, send_time)
+        generation_latency = None if cloud_clock else elapsed(arrival, start)
+        row = dict(probe_id=probe_id, group_id=group, object_id=0, generated_mono_us=start,
+                   ingested_mono_us=ingest.get("monotonic_us"), admitted=ingest.get("accepted"),
+                   send_outcome=send.get("outcome"), send_mono_us=send.get("monotonic_us"),
+                   received=group in received,
+                   first_received_mono_us=received_event.get("monotonic_us"),
+                   generation_to_first_receive_us=generation_latency,
+                   submission_to_first_receive_us=submit_latency,
+                   received_on_time=submit_latency <= PROBE_DEADLINE_US if submit_latency is not None else None,
+                   first_rendered_frame_id=render.get("frame_id"),
+                   first_rendered_mono_us=render.get("rendered_mono_us"),
+                   first_played_frame_id=play.get("frame_id"), first_played_mono_us=play.get("played_mono_us"),
+                   play_latency_us=elapsed(play.get("played_mono_us"), start))
+        if cloud_clock:
+            row.update(send_observed_us=send.get("observed_us"),
+                       first_received_observed_us=received_event.get("observed_us"))
+        rows.append(row)
     with (root / "probes.csv").open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=[
+        fields = [
             "probe_id", "group_id", "object_id", "generated_mono_us", "ingested_mono_us",
             "admitted", "send_outcome", "send_mono_us", "received", "first_received_mono_us",
             "generation_to_first_receive_us", "submission_to_first_receive_us", "received_on_time",
             "first_rendered_frame_id", "first_rendered_mono_us",
-            "first_played_frame_id", "first_played_mono_us", "play_latency_us"])
+            "first_played_frame_id", "first_played_mono_us", "play_latency_us"]
+        if cloud_clock:
+            fields.extend(("send_observed_us", "first_received_observed_us"))
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
     counts = dict.fromkeys(("admitted", "submitted", "received", "received_on_time", "received_late",
@@ -174,14 +190,16 @@ def summarize_probes(root, player):
     def latencies(key):
         return distribution([row[key] for row in rows if row[key] is not None])
 
-    return dict(generated=len(rows), on_time_deadline_us=PROBE_DEADLINE_US, **counts,
-                submitted_on_time_fraction=counts["received_on_time"] / counts["submitted"]
-                if counts["submitted"] else None,
-                renderer_missed_ticks=sum(r.get("missed_ticks") or 0 for r in renders),
-                played_markers=markers,
-                generation_to_first_receive_us=latencies("generation_to_first_receive_us"),
-                submission_to_first_receive_us=latencies("submission_to_first_receive_us"),
-                generation_to_first_play_us=latencies("play_latency_us"))
+    result = dict(generated=len(rows), on_time_deadline_us=PROBE_DEADLINE_US, **counts,
+                  submitted_on_time_fraction=counts["received_on_time"] / counts["submitted"]
+                  if counts["submitted"] else None,
+                  renderer_missed_ticks=sum(r.get("missed_ticks") or 0 for r in renders),
+                  played_markers=markers,
+                  submission_to_first_receive_us=latencies("submission_to_first_receive_us"),
+                  generation_to_first_play_us=latencies("play_latency_us"))
+    if not cloud_clock:
+        result["generation_to_first_receive_us"] = latencies("generation_to_first_receive_us")
+    return result
 
 
 def underruns(buffers, horizon):
@@ -209,6 +227,8 @@ def underruns(buffers, horizon):
 
 
 def summarize(root):
+    manifest = root / "topology.json"
+    topology = json.loads(manifest.read_text()) if manifest.exists() else {}
     with (root / "frames.csv").open(newline="") as source:
         rows = list(csv.DictReader(source))
     events = jsonl(root / "client/player.jsonl")
@@ -285,8 +305,10 @@ def summarize(root):
                   horizon_source="measurement", profile=measurements[0].get("profile"),
                   target_us=measurements[0].get("target_us"), tracks=tracks,
                   moq_connections=report(root, horizon))
+    if topology.get("shared_clock") is False and "clock_sync" in topology:
+        result["clock_sync"] = topology["clock_sync"]
     if (root / "client/probes.jsonl").exists():
-        result["duplex"] = summarize_probes(root, events)
+        result["duplex"] = summarize_probes(root, events, topology)
     return result
 
 

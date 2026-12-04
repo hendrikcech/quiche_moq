@@ -1,0 +1,36 @@
+#cloud-config
+bootcmd:
+  - [sh, -c, "systemctl disable --now systemd-timesyncd.service || true"]
+
+package_update: true
+packages:
+  - chrony
+
+write_files:
+  - path: /etc/apparmor.d/moq-nrr-nix
+    owner: root:root
+    permissions: "0644"
+    content: |
+      abi <abi/4.0>,
+      include <tunables/global>
+
+      profile moq-nrr-nix /home/ubuntu/.local/share/nix/root/nix/store/*-nix-static-*/bin/nix flags=(unconfined) {
+        userns,
+      }
+
+  - path: /etc/nixnet-chrony.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
+      driftfile /var/lib/chrony/chrony.drift
+      makestep 1.0 3
+      rtcsync
+      leapsectz right/UTC
+      logdir /var/log/chrony
+
+runcmd:
+  - [sh, -c, "if [ \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)\" = 1 ]; then apparmor_parser -r /etc/apparmor.d/moq-nrr-nix; fi"]
+  - [install, -o, root, -g, root, -m, "0644", /etc/nixnet-chrony.conf, /etc/chrony/chrony.conf]
+  - [systemctl, enable, chrony.service]
+  - [systemctl, restart, chrony.service]

@@ -62,6 +62,11 @@
             cargo = rustToolchain;
             rustc = rustToolchain;
           };
+          staticRustToolchain = toolchainWith [ "x86_64-unknown-linux-musl" ];
+          staticRustPlatform = pkgs.pkgsStatic.makeRustPlatform {
+            cargo = staticRustToolchain;
+            rustc = staticRustToolchain;
+          };
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
@@ -98,13 +103,13 @@
           # the actual binary is 8MB). Remapping both to fake,
           # non-store paths stops the scanner from seeing them.
           remapPaths = "--remap-path-prefix=/build=/src --remap-path-prefix=${rustToolchain}=/rust-toolchain";
-          buildMember =
-            path: localNoq:
+          buildMemberWith =
+            buildPkgs: platform: path: localNoq:
             let
               manifest = (pkgs.lib.importTOML (./. + "/${path}/Cargo.toml")).package;
               lockFile = if localNoq then ./moq_cli/nixnet/noq.Cargo.lock else ./Cargo.lock;
             in
-            rustPlatform.buildRustPackage {
+            platform.buildRustPackage ({
               pname = manifest.name;
               version = manifest.version;
               cargoLock = cargoLock // { inherit lockFile; };
@@ -125,16 +130,25 @@
                 noq-proto = { path = "${noq-src}/noq-proto" }
                 EOF
               '';
-              nativeBuildInputs = with pkgs; [
-                clang
-                git
-                cmake
-              ];
+              nativeBuildInputs =
+                (with buildPkgs; [
+                  clang
+                  git
+                  cmake
+                ])
+                ++ pkgs.lib.optional buildPkgs.stdenv.hostPlatform.isStatic buildPkgs.rustPlatform.bindgenHook;
               env = {
                 LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-                RUSTFLAGS = remapPaths;
+                RUSTFLAGS = remapPaths + pkgs.lib.optionalString buildPkgs.stdenv.hostPlatform.isStatic
+                  " --remap-path-prefix=${staticRustToolchain}=/rust-toolchain";
               };
-            };
+            } // pkgs.lib.optionalAttrs buildPkgs.stdenv.hostPlatform.isStatic {
+              preBuild = ''
+                # Let Rust select static linking for musl without affecting host build scripts.
+                unset NIX_CFLAGS_LINK
+              '';
+            });
+          buildMember = buildMemberWith pkgs rustPlatform;
           # the version of the wasm-bindgen crate in Cargo.lock, which the CLI must match
           wasmBindgenCli = pkgs.buildWasmBindgenCli rec {
             src = pkgs.fetchCrate {
@@ -188,6 +202,11 @@
         in
         {
           packages.moq-cli = buildMember "moq_cli" false;
+          packages.moq-cli-static = pkgs.lib.mkIf (system == "x86_64-linux") (
+            (buildMemberWith pkgs.pkgsStatic staticRustPlatform "moq_cli" false).overrideAttrs {
+              allowedReferences = [ ];
+            }
+          );
           packages.moq-cli-local-noq = buildMember "moq_cli" true;
           packages.moq-cli-multipath = self'.packages.moq-cli-local-noq.overrideAttrs (_: {
             cargoBuildFeatures = [ "multipath" ];

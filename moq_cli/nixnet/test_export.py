@@ -126,6 +126,13 @@ class ExportTest(unittest.TestCase):
                 self.assertEqual([(r["observed_us"], r["node"], r["source"]) for r in csv.DictReader(f)],
                                  [("900", "relay", "app"), ("950", "client", "player"),
                                   ("1000", "client", "app")])
+            (root / "topology.json").write_text(json.dumps(dict(
+                shared_clock=False,
+                clock_sync=dict(max_pair_error_us=1000, node_error_us=dict(
+                    server=700, relay=0, client=400)))))
+            export(root)
+            with (root / "frames.csv").open() as f:
+                self.assertEqual(next(csv.DictReader(f))["latency_us"], "500")
             player_path = root / "client/player.jsonl"
             playback = [json.loads(line) for line in player_path.read_text().splitlines()]
             playback[1]["media_pts_us"] += 10

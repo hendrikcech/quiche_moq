@@ -151,3 +151,51 @@ class ConnectionsTest(unittest.TestCase):
             self.assertIsNone(game["submitted"])
             self.assertIsNone(game["submitted_not_observed_at_peer"])
             self.assertIsNone(game["submission_to_receive_us"])
+
+    def test_cloud_timing_uses_pair_error_and_wall_clock_datagrams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            topology = dict(shared_clock=False, connections=[
+                dict(nodes=["server", "relay"], physical_links=["server--relay"])],
+                clock_sync=dict(max_pair_error_us=1000,
+                                node_error_us=dict(server=600, relay=500, client=None)))
+            (root / "topology.json").write_text(json.dumps(topology))
+            trace(root, "server", "a", "b",
+                  event("moqt:subgroup_header_created", 1, stream_id=3, track_alias=0,
+                        group_id=3, subgroup_id=7),
+                  event("moqt:subgroup_object_created", 2, stream_id=3, object_id=7,
+                        object_payload_length=10))
+            trace(root, "relay", "b", "a",
+                  event("moqt:subgroup_header_parsed", 1, stream_id=3, track_alias=0,
+                        group_id=3, subgroup_id=7),
+                  event("moqt:subgroup_object_parsed", 2, stream_id=3, object_id=7,
+                        group_id=3, subgroup_id=7, object_payload_length=10),
+                  event("moqt:subgroup_object_received", 4, stream_id=3, object_id=7,
+                        group_id=3, subgroup_id=7))
+            send = dict(event="datagram_send", track=INPUT, group_id=0, object_id=0,
+                        outcome="submitted", monotonic_us=9000, observed_us=1000, local_cid="a")
+            receive = dict(event="datagram_received", track=INPUT, group_id=0, object_id=0,
+                           monotonic_us=2, observed_us=1500, local_cid="b")
+            input_alias_server = dict(alias("a", "tx", INPUT), track_alias=1)
+            input_alias_relay = dict(alias("b", "rx", INPUT), track_alias=1)
+            write(root / "server/app.jsonl", [
+                alias("a", "tx", VIDEO), input_alias_server, send])
+            write(root / "relay/app.jsonl", [
+                alias("b", "rx", VIDEO), input_alias_relay, receive])
+
+            def tracks():
+                result = report(root, (1, 10))
+                direction = next(d for c in result["connections"] for d in c["directions"]
+                                 if (d["from"], d["to"]) == ("server", "relay"))
+                return direction["tracks"]
+
+            output = tracks()
+            self.assertEqual(output[VIDEO]["header_to_payload_complete_us"]["median"], 2000)
+            self.assertEqual(output[INPUT]["submission_to_receive_us"]["median"], 500)
+            self.assertEqual(output[INPUT]["received"], 1)
+
+            topology["clock_sync"]["node_error_us"].update(server=400, relay=500)
+            (root / "topology.json").write_text(json.dumps(topology))
+            output = tracks()
+            self.assertEqual(output[VIDEO]["header_to_payload_complete_us"]["median"], 2000)
+            self.assertEqual(output[INPUT]["submission_to_receive_us"]["median"], 500)

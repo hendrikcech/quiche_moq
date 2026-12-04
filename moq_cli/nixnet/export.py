@@ -149,7 +149,8 @@ def export(root):
                                                               "media_pts_us", "duration_us")})
                         row["status"] = result.get("outcome", "playout_unknown")
                         if result.get("played_us") is not None and result.get("playout_due_us") is not None:
-                            row["latency_us"] = result["played_us"] - event["observed_us"]
+                            if event.get("observed_us") is not None:
+                                row["latency_us"] = result["played_us"] - event["observed_us"]
                             row["playout_lateness_us"] = result["played_us"] - result["playout_due_us"]
         frames.append(row)
     if not frames:

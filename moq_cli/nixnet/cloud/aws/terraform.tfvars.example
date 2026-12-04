@@ -1,0 +1,33 @@
+public_key_path = "~/.ssh/id_ed25519.pub"
+
+# Optional: replace the default relay/publisher map.
+# nodes = {
+#   relay-frankfurt = {
+#     role          = "relay"
+#     region        = "eu-central-1"
+#     instance_type = "c7i.large"
+#     port          = 8080
+#   }
+#   publisher-stockholm = {
+#     role          = "publisher"
+#     region        = "eu-north-1"
+#     instance_type = "c7i.xlarge"
+#   }
+# }
+
+# ingress_rules defaults to UDP 1024-65535 from 0.0.0.0/0 and ::/0.
+# Replace it with TCP/UDP ranges or protocol = "-1" rules as needed:
+# ingress_rules = [
+#   {
+#     protocol  = "tcp"
+#     from_port = 443
+#     to_port   = 443
+#     cidr      = "198.51.100.0/24"
+#   },
+#   {
+#     protocol  = "-1"
+#     from_port = -1
+#     to_port   = -1
+#     cidr      = "10.0.0.0/8"
+#   }
+# ]

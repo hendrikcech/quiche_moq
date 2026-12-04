@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""Provision or run a distributed MoQ duplex experiment."""
+
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+
+CLOUD = Path(__file__).resolve().parent
+NIXNET = CLOUD.parent
+ROOT = NIXNET.parent.parent
+STACK = CLOUD / "aws"
+STATE = STACK / ".terraform" / "moq-cloud"
+REMOTE = PurePosixPath(".cache/moq-cloud")
+DEFAULT_CLIENT = "testbed-02-stl2"
+CLOCK_PAIR_LIMIT_US = 1000
+REMOTE_DEADLINE_GRACE = 100
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(NIXNET))
+from clock_sync import clock_warnings, tracking_error_us
+
+
+def command(*args, check=True, **kwargs):
+    return subprocess.run(args, check=check, **kwargs)
+
+
+def tofu(*args, **kwargs):
+    return command("tofu", f"-chdir={STACK}", *args, **kwargs)
+
+
+def ssh_target(target, *args, timeout=30, **kwargs):
+    return command("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                   f"ssh://{target}", shlex.join(map(str, args)),
+                   timeout=timeout, **kwargs)
+
+
+def ssh(node, *args, **kwargs):
+    return ssh_target(node["ssh"], *args, **kwargs)
+
+
+def valid_ssh_target(value):
+    if not isinstance(value, str):
+        return False
+    match = re.fullmatch(
+        r"(?:(?P<user>[A-Za-z_][A-Za-z0-9_.-]*)@)?"
+        r"(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*)(?::(?P<port>[0-9]+))?", value)
+    return bool(match and (
+        match["port"] is None
+        or len(match["port"]) <= 5 and 1 <= int(match["port"]) <= 65535))
+
+
+def valid_endpoint(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return ipaddress.ip_address(value).version == 4
+    except ValueError:
+        return len(value) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in value.rstrip(".").split("."))
+
+
+def endpoint_url(node):
+    return f"https://{node['endpoint']}:{node['port']}"
+
+
+def normalize_node(name, raw, role):
+    if not isinstance(raw, dict):
+        raise ValueError(f"inventory node {name!r} must be an object")
+    ssh_target = raw.get("ssh")
+    if ssh_target is None and raw.get("host"):
+        ssh_target = f"{raw.get('user')}@{raw['host']}" if raw.get("user") else raw["host"]
+    if not valid_ssh_target(ssh_target):
+        raise ValueError(f"inventory node {name!r} needs a valid ssh target")
+    node = {"role": role, "ssh": ssh_target}
+    clock_target = raw.get("clock_ssh")
+    if "clock_ssh" in raw and not valid_ssh_target(clock_target):
+        raise ValueError(f"inventory node {name!r} has an invalid clock_ssh target")
+    if clock_target is None and ssh_target == DEFAULT_CLIENT:
+        clock_target = "testbed-02"
+    if clock_target is not None:
+        node["clock_ssh"] = clock_target
+    for key in ("region", "instance_id"):
+        if key in raw:
+            node[key] = raw[key]
+    if role != "client":
+        endpoint = raw.get("endpoint", raw.get("host"))
+        port = raw.get("port")
+        if not valid_endpoint(endpoint):
+            raise ValueError(f"inventory node {name!r} needs a valid MoQ endpoint")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"inventory node {name!r} MoQ port must be between 1 and 65535")
+        node.update(endpoint=endpoint, port=port)
+    return node
+
+
+def normalize_inventory(data):
+    if not isinstance(data, dict):
+        raise ValueError("inventory must be a JSON object")
+    full = "nodes" in data
+    raw_nodes = data["nodes"] if full else data
+    if not isinstance(raw_nodes, dict):
+        raise ValueError("inventory nodes must be a JSON object")
+    roles = {}
+    for name, raw in raw_nodes.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            raise ValueError(f"invalid inventory node name: {name!r}")
+        if not isinstance(raw, dict) or raw.get("role") not in ("publisher", "relay", "client"):
+            raise ValueError(f"inventory node {name!r} needs role publisher, relay, or client")
+        roles.setdefault(raw["role"], []).append(name)
+
+    publishers = roles.get("publisher", [])
+    clients = roles.get("client", [])
+    relays = roles.get("relay", [])
+    if set(relays) & {"server", "client", "origin"}:
+        raise ValueError("relay names must not be server, client, or origin")
+    if len(publishers) != 1 or len(clients) > 1:
+        raise ValueError("inventory needs exactly one publisher and at most one client")
+    if full:
+        relay_chain = data.get("relay_chain")
+        if not isinstance(relay_chain, list) or any(not isinstance(name, str) for name in relay_chain):
+            raise ValueError("full inventory needs an explicit relay_chain list (use [] for direct)")
+    else:
+        if len(relays) > 1:
+            raise ValueError("multiple relays need a full inventory with an explicit relay_chain")
+        relay_chain = relays
+    if len(set(relay_chain)) != len(relay_chain) or set(relay_chain) != set(relays):
+        raise ValueError("relay_chain must list every relay exactly once")
+
+    nodes = {"server": normalize_node(publishers[0], raw_nodes[publishers[0]], "publisher")}
+    for name in relay_chain:
+        nodes[name] = normalize_node(name, raw_nodes[name], "relay")
+    if clients:
+        nodes["client"] = normalize_node(clients[0], raw_nodes[clients[0]], "client")
+    else:
+        nodes["client"] = normalize_node("client", {"role": "client", "ssh": DEFAULT_CLIENT}, "client")
+    return nodes, relay_chain
+
+
+def inventory(path=None):
+    if path:
+        data = json.loads(path.read_text())
+    else:
+        data = json.loads(tofu("output", "-json", "inventory", stdout=subprocess.PIPE,
+                               text=True).stdout)
+    return normalize_inventory(data)
+
+
+def create():
+    tofu("init", "-input=false")
+    tofu("apply")
+    nodes, _ = inventory()
+    for name, node in nodes.items():
+        if name != "client":
+            print(f"{name}: {node.get('region', '')} {node.get('instance_id', '')} {node['ssh']}",
+                  flush=True)
+    wait_cloud_init(nodes)
+
+
+def wait_cloud_init(nodes):
+    for node in nodes.values():
+        if "instance_id" not in node:
+            continue
+        deadline = time.monotonic() + 120
+        while True:
+            result = ssh(node, "cloud-init", "status", "--wait", timeout=600,
+                         capture_output=True, text=True, check=False)
+            if result.returncode != 255 or time.monotonic() >= deadline:
+                break
+            time.sleep(3)
+        if result.returncode:
+            raise RuntimeError(f"{node['ssh']} bootstrap: {result.stderr}{result.stdout}")
+
+
+def pinned_flake(reference=None):
+    if reference and "#" in reference:
+        raise ValueError("--flake must name a flake, not a package output")
+    source = reference or str(NIXNET)
+    metadata = json.loads(command(
+        "nix", "flake", "metadata", "--json", "--no-write-lock-file", source,
+        stdout=subprocess.PIPE, text=True).stdout)
+    resolved_url = metadata.get("resolvedUrl")
+    if not isinstance(resolved_url, str):
+        raise ValueError("nix flake metadata did not return a resolved flake URL")
+    metadata["path"] = json.loads(command(
+        "nix", "flake", "archive", "--json", "--no-write-lock-file", resolved_url,
+        stdout=subprocess.PIPE, text=True).stdout).get("path")
+    return store_flake_ref(metadata)
+
+
+def store_flake_ref(metadata):
+    path = metadata.get("path")
+    if not isinstance(path, str) or not path.startswith("/nix/store/"):
+        raise ValueError("nix flake metadata did not return an immutable store path")
+    resolved = metadata.get("resolved", {})
+    directory = resolved.get("dir") if isinstance(resolved, dict) else None
+    if directory is not None and (
+        not isinstance(directory, str) or PurePosixPath(directory).is_absolute()
+        or ".." in PurePosixPath(directory).parts
+    ):
+        raise ValueError("nix flake metadata returned an invalid source directory")
+    suffix = f"?dir={quote(directory, safe='/')}" if directory else ""
+    return f"path:{path}{suffix}"
+
+
+def remote_home(node):
+    home = ssh(node, "printenv", "HOME", capture_output=True, text=True).stdout.strip()
+    path = PurePosixPath(home)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{node['ssh']} did not return an absolute home directory")
+    return path
+
+
+def nrr_env():
+    # OpenSSH's control socket can exceed the Unix path limit in nested Nix shells.
+    return dict(os.environ, TMPDIR="/tmp")
+
+
+@contextlib.contextmanager
+def progress(label, detail):
+    start = time.monotonic()
+    interactive = sys.stdout.isatty()
+    width = 0
+
+    def update(text):
+        nonlocal width
+        line = f"{label}: {text}"
+        if interactive:
+            print("\r" + line.ljust(width), end="", flush=True)
+            width = max(width, len(line))
+
+    if interactive:
+        update(detail)
+    else:
+        print(f"{label}: {detail}", flush=True)
+    try:
+        yield update
+    except BaseException:
+        result = "failed"
+        raise
+    else:
+        result = "done"
+    finally:
+        line = f"{label}: {result} in {time.monotonic() - start:.1f}s"
+        print(("\r" + line.ljust(width)) if interactive else line, flush=True)
+
+
+def stage_one(name, node, role_ref, link, log):
+    args = ["nrr", node["ssh"], role_ref, "--no-exec", "-o", str(link)]
+    result = command(*args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     text=True, check=False, cwd=ROOT, env=nrr_env())
+    log.write_text(shlex.join(args) + "\n" + result.stdout)
+    if result.returncode:
+        return f"{name}: nrr stage exited {result.returncode}: {result.stdout.strip()}"
+    return None
+
+
+def stage_all(nodes, flake, homes, run_id, directory):
+    links = {}
+    for name in nodes:
+        base = homes[name] / REMOTE
+        link = base / "links" / run_id / name
+        links[name] = link
+        ssh(nodes[name], "mkdir", "-p", base / "links" / run_id,
+            base / "runs" / run_id / name)
+    failures = []
+    with progress("Staging", ", ".join(nodes)) as update, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        futures = {
+            pool.submit(stage_one, name, nodes[name], f"{flake}#remote-{nodes[name]['role']}",
+                        links[name], directory / name / "stage.log"): name
+            for name in nodes
+        }
+        for future in concurrent.futures.as_completed(futures):
+            if error := future.result():
+                failures.append(error)
+            del futures[future]
+            update(", ".join(futures.values()) or "finishing")
+        if failures:
+            raise RuntimeError("remote role staging failed; nothing was launched:\n" +
+                               "\n".join(failures))
+    return links
+
+
+def role_args(name, node, work, seconds, relays, nodes):
+    if name == "server":
+        return [str(work), str(seconds), str(node["port"])]
+    if name == "client":
+        peer = relays[-1] if relays else "server"
+        return [str(work), str(seconds), endpoint_url(nodes[peer])]
+    previous = "server" if relays.index(name) == 0 else relays[relays.index(name) - 1]
+    return [str(work), str(seconds), str(node["port"]), endpoint_url(nodes[previous])]
+
+
+def start_role(name, node, role_ref, args, directory):
+    log = (directory / name / "nrr.log").open("wb")
+    try:
+        process = subprocess.Popen(["nrr", node["ssh"], role_ref, "--", *args],
+                                   cwd=ROOT, env=nrr_env(), stdin=subprocess.PIPE, stdout=log,
+                                   stderr=subprocess.STDOUT)
+    except BaseException:
+        log.close()
+        raise
+    return {"name": name, "node": node, "process": process, "log": log,
+            "started": time.monotonic()}
+
+
+def ensure_running(started, context):
+    for item in started:
+        result = item["process"].poll()
+        if result is not None:
+            raise RuntimeError(f"{item['name']} nrr exited with status {result} during {context}")
+
+
+def wait_for(description, ready, started, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ensure_running(started, description)
+        try:
+            if ready():
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.25)
+    raise RuntimeError(f"timed out waiting for {description}")
+
+
+def listening(node, work, port):
+    result = ssh(node, "grep", "-Fqs", f"listening on 0.0.0.0:{port}", work / "moq.log",
+                 timeout=10, check=False)
+    return result.returncode == 0
+
+
+def publisher_accepted(node, work):
+    expression = ('/"event":"subscription"/ && /"state":"accepted"/ && '
+                  '/"track":"game--input"/ { found=1; exit } END { exit !found }')
+    path = work / "app.jsonl"
+    result = ssh(node, "grep", "-Fqs", '"event":"subscription"', path,
+                 timeout=10, check=False)
+    if result.returncode:
+        return False
+    result = ssh(node, "awk", expression, path, timeout=10, check=False)
+    return result.returncode == 0
+
+
+def client_measurement(node, work):
+    result = ssh(node, "grep", "-Fqs", '"event":"measurement"', work / "player.jsonl",
+                 timeout=10, check=False)
+    return result.returncode == 0
+
+
+def start_and_ready(nodes, flake, seconds, relays, directory, works, started):
+    roles = ["server", *relays, "client"]
+    with progress("Starting", ", ".join(roles)) as update:
+        for index, name in enumerate(roles):
+            update(", ".join(roles[index:]))
+            node = nodes[name]
+            ref = f"{flake}#remote-{node['role']}"
+            args = role_args(name, node, works[name], seconds, relays, nodes)
+            started.append(start_role(name, node, ref, args, directory))
+            if name != "client":
+                wait_for(f"{name} listening on 0.0.0.0:{node['port']}",
+                         lambda n=node, w=works[name]: listening(n, w, n["port"]), started)
+
+        server = nodes["server"]
+        client = nodes["client"]
+        wait_for("client playback and publisher reverse subscription",
+                 lambda: client_measurement(client, works["client"]) and
+                 publisher_accepted(server, works["server"]), started)
+        ssh(client, "touch", works["client"] / ".probe-ready")
+    return works
+
+
+def wait_roles(started, hard_deadline, seconds, update):
+    play_start = time.monotonic()
+    while True:
+        now = time.monotonic()
+        update(f"{now - play_start:.0f}s / {seconds}s; "
+               f"timeout in {max(0, hard_deadline - now):.0f}s")
+        client = next(item for item in started if item["name"] == "client")
+        client_status = client["process"].poll()
+        if client_status is not None:
+            if client_status:
+                raise RuntimeError(
+                    f"client nrr exited with status {client_status}")
+            return
+        for item in started:
+            if item["name"] == "client":
+                continue
+            result = item["process"].poll()
+            if result is not None:
+                raise RuntimeError(
+                    f"{item['name']} nrr exited with status {result} before the client completed")
+        if now >= hard_deadline:
+            raise RuntimeError("client nrr exceeded its hard deadline")
+        time.sleep(0.2)
+
+
+def stop_roles(started, hard_deadline):
+    errors = []
+    for item in started:
+        stream = item["process"].stdin
+        if stream and not stream.closed:
+            try:
+                stream.close()
+            except OSError as exc:
+                errors.append(f"{item['name']} stdin close failed: {exc}")
+    graceful_deadline = min(time.monotonic() + 15, hard_deadline)
+    while any(item["process"].poll() is None for item in started) and time.monotonic() < graceful_deadline:
+        time.sleep(0.1)
+    # The remote role's own deadline is the final bound if stdin closure did not drain it.
+    while any(item["process"].poll() is None for item in started) and time.monotonic() < hard_deadline:
+        time.sleep(0.2)
+    for item in started:
+        process = item["process"]
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if process.returncode:
+            errors.append(f"{item['name']} nrr exited with status {process.returncode}")
+        item["log"].close()
+    return errors
+
+
+def clock_sample(directory, phase, name, node, local_clock_nodes):
+    error_us = None
+    for label, args in (("tracking", ("-n", "-c", "tracking")),
+                        ("sources", ("-n", "sources"))):
+        try:
+            result = (command("chronyc", *args, timeout=10, capture_output=True,
+                              text=True, check=False) if name in local_clock_nodes else
+                      ssh_target(node.get("clock_ssh", node["ssh"]), "chronyc", *args,
+                                 timeout=10, capture_output=True, text=True, check=False))
+            raw = result.stdout + result.stderr
+            if label == "tracking" and result.returncode == 0:
+                error_us = tracking_error_us(result.stdout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raw = str(exc) + "\n"
+        (directory / f"clock-{phase}-{label}.txt").write_text(raw)
+    return error_us
+
+
+def clock_sources(nodes):
+    try:
+        local_boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        local_boot_id = None
+    local = set()
+    for name, node in nodes.items():
+        if not node.get("clock_ssh") or not local_boot_id:
+            continue
+        try:
+            result = ssh(node, "cat", "/proc/sys/kernel/random/boot_id", timeout=10,
+                         capture_output=True, text=True, check=False)
+            if result.returncode == 0 and result.stdout.strip() == local_boot_id:
+                local.add(name)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return local
+
+
+def clock_samples(nodes, directory, phase, local_clock_nodes):
+    return {name: clock_sample(directory / name, phase, name, node, local_clock_nodes)
+            for name, node in nodes.items()}
+
+
+def clock_metadata(before, after):
+    node_errors = {
+        name: max(before[name], after[name])
+        if before[name] is not None and after[name] is not None else None
+        for name in before
+    }
+    available = [value for samples in (before, after) for value in samples.values()
+                 if value is not None]
+    return {
+        "max_pair_error_us": CLOCK_PAIR_LIMIT_US,
+        "before_node_error_us": before,
+        "after_node_error_us": after,
+        "node_error_us": node_errors,
+        "worst_node_error_us": max(available) if available else None,
+    }
+
+
+def collect_remote(node, work, directory):
+    errors = []
+    archive = directory / "remote.tar.gz"
+    try:
+        with archive.open("wb") as output:
+            ssh(node, "tar", "-C", work, "--exclude=*.fifo", "-czf", "-", ".",
+                stdout=output, timeout=120)
+        with tarfile.open(archive) as packed:
+            packed.extractall(directory, filter="data")
+        archive.unlink()
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        errors.append(str(exc))
+        archive.unlink(missing_ok=True)
+    return errors
+
+
+def topology_for(nodes, relays):
+    path = ["server", *relays, "client"]
+    return {
+        "shared_clock": False,
+        "connections": [{"nodes": [a, b], "physical_links": [f"{a}--{b}"]}
+                        for a, b in zip(path, path[1:])],
+        "instances": nodes,
+    }
+
+
+def measure(nodes, relays, seconds, flake_arg):
+    flake = pinned_flake(flake_arg)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    directory = NIXNET / "results" / f"moq-cloud-{run_id}"
+    names = ["server", *relays, "client"]
+    for name in names:
+        (directory / name).mkdir(parents=True)
+    print(f"Results: {directory}", flush=True)
+    topology = topology_for(nodes, relays)
+    topology["flake_ref"] = flake
+    started = []
+    works = {}
+    hard_deadline = time.monotonic() + seconds + REMOTE_DEADLINE_GRACE
+    run_error = None
+    collection_errors = []
+    local_clock_nodes = set()
+    try:
+        local_clock_nodes = clock_sources(nodes)
+        wait_cloud_init(nodes)
+        # Connect to each exact SSH target before nrr, so its SSH can reuse the known host keys.
+        homes = {name: remote_home(node) for name, node in nodes.items()}
+        works = {name: homes[name] / REMOTE / "runs" / run_id / name for name in names}
+        stage_all(nodes, flake, homes, run_id, directory)
+        before = clock_samples(nodes, directory, "before", local_clock_nodes)
+        # Every nrr process stays foreground; only this controller owns each open stdin pipe.
+        start_and_ready(nodes, flake, seconds, relays, directory, works, started)
+        hard_deadline = max(item["started"] + seconds + REMOTE_DEADLINE_GRACE
+                            for item in started)
+        with progress("Playing", f"0s / {seconds}s; timeout in "
+                      f"{max(0, hard_deadline - time.monotonic()):.0f}s") as update:
+            wait_roles(started, hard_deadline, seconds, update)
+    except BaseException as exc:
+        run_error = exc
+    finally:
+        if started:
+            hard_deadline = max(item["started"] + seconds + REMOTE_DEADLINE_GRACE
+                                for item in started)
+        cleanup_errors = stop_roles(started, hard_deadline)
+        if cleanup_errors:
+            print("Remote role cleanup: " + "; ".join(cleanup_errors), file=sys.stderr)
+            if run_error is None:
+                run_error = RuntimeError("remote role cleanup failed")
+        if started:
+            after = clock_samples(nodes, directory, "after", local_clock_nodes)
+            topology["clock_sync"] = clock_metadata(before, after)
+            warnings = clock_warnings(topology)
+            topology["clock_sync"]["warnings"] = warnings
+            for warning in warnings:
+                print(f"Clock warning: {warning}", file=sys.stderr)
+        for item in reversed(started):
+            work = works[item["name"]]
+            collection_errors.extend(
+                f"{item['name']}: {error}" for error in collect_remote(
+                    item["node"], work, directory / item["name"]))
+        (directory / "topology.json").write_text(json.dumps(topology, indent=2) + "\n")
+
+    if collection_errors:
+        for error in collection_errors:
+            print(f"Could not collect remote artifacts: {error}", file=sys.stderr)
+    if run_error:
+        if collection_errors:
+            raise RuntimeError(f"{run_error}; artifact collection also failed") from run_error
+        raise run_error
+    if collection_errors:
+        raise RuntimeError("measurement artifact collection failed")
+    for script in ("export.py", "summary.py"):
+        command(sys.executable, "-B", NIXNET / script, directory, stdout=subprocess.DEVNULL)
+    summary = json.loads((directory / "summary.json").read_text())
+    received = summary["duplex"]["received"]
+    if not received:
+        raise RuntimeError("no input probe reached the publisher")
+    print(f"Played {summary['tracks']['tos--video']['played_frames']} frames; "
+          f"publisher received {received} input probes.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("create", help="provision the OpenTofu nodes and wait for setup")
+    measure_parser = commands.add_parser("measure", help="run the distributed duplex experiment")
+    measure_parser.add_argument("--inventory", type=Path,
+                                help="full JSON inventory or OpenTofu inventory output")
+    measure_parser.add_argument("--flake", help="flake ref to pin in the store (default: this checkout)")
+    measure_parser.add_argument("--seconds", type=int, default=10,
+                                help="measurement duration in seconds (default: 10)")
+    commands.add_parser("destroy", help="tear down the OpenTofu stack")
+    args = parser.parse_args()
+    if args.action == "measure" and not 4 <= args.seconds <= 300:
+        parser.error("--seconds must be between 4 and 300")
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with (STATE / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.action == "create":
+                create()
+            elif args.action == "measure":
+                nodes, relays = inventory(args.inventory)
+                measure(nodes, relays, args.seconds, args.flake)
+            else:
+                tofu("destroy")
+    except BlockingIOError:
+        parser.exit(1, "another cloud command is running in this checkout\n")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"{exc}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted\n")
+
+
+if __name__ == "__main__":
+    main()

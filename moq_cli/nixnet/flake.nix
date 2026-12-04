@@ -3,6 +3,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
     nixnet.url = "github:birneee/nixnet";
+    nix-run-remote.url = "github:birneee/nix-run-remote/e0f60eefbf7c0e3949d138d7c4462bc73f5ae5d4";
     moq.url = "path:../..";
   };
   outputs =
@@ -18,6 +19,12 @@
           inherit (pkgs) lib;
           nixnet = inputs'.nixnet.legacyPackages;
           moqPackages = inputs'.moq.packages;
+          tosVideoDir = pkgs.fetchzip {
+            url = "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/ToS-4k-1920.mov.zip";
+            hash = "sha256-d3wRk7jsJRlIKJXtslt/GlvL7esGXzKUkbIKA51WYp8=";
+            stripRoot = false; # The archive contains the movie without a wrapper directory.
+          };
+          workloads = import ./workloads.nix { inherit lib tosVideoDir; };
           runExperiment =
             withPlayer: experiment:
             let
@@ -57,23 +64,15 @@
               cd -- ./moq_cli/nixnet
               exec ${lib.getExe launcher} "$@"
             '';
-          tosVideoDir = pkgs.fetchzip {
-            url = "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/ToS-4k-1920.mov.zip";
-            hash = "sha256-d3wRk7jsJRlIKJXtslt/GlvL7esGXzKUkbIKA51WYp8=";
-            stripRoot = false; # The archive contains the movie without a wrapper directory.
-          };
-          movieOptions = ''
-            -stream_loop -1 -re -i ${tosVideoDir}/ToS-4k-1920.mov \
-            -map 0:v:0 -c:v libx264 -preset ultrafast -g 20 -bf 0 -threads 1'';
-          muxOptions = "-movflags empty_moov+default_base_moof+frag_every_frame -flush_packets 1 -f mp4 /tmp/pv.mp4";
-          cacheDepth = 512;
+          movieOptions = lib.escapeShellArgs workloads.simplexEncoderArgs;
+          muxOptions = lib.escapeShellArgs (workloads.ffmpegMuxArgs "/tmp/pv.mp4");
+          cacheDepth = workloads.cacheDepth;
           relayCommand = command: upstream: duplex: ''
             ${command} --listen 443 ${
               lib.optionalString (upstream != null)
                 "--connect 'https://${upstream}${lib.optionalString (!duplex) "#upstream"}'"
             } \
-              --relay-namespace "tos--*" ${lib.optionalString duplex ''--relay-namespace "game--*"''} --sub "*" --pub "*" \
-              --cache-max-obj 1048576 --cache-avg-obj 65536 --cache-depth ${toString cacheDepth}
+              ${lib.escapeShellArgs (workloads.relayMoqArgs duplex)}
           '';
           smoke = import ./smoke.nix {
             inherit
@@ -99,7 +98,7 @@
             links:
             let
               count = builtins.length links;
-              nodes = [ "client" ] ++ map (link: link.to) links ++ [ "server" ];
+              nodes = [ "client" ] ++ map (link: link.to) links;
               segments = lib.imap0 (
                 i: link:
                 let
@@ -115,9 +114,9 @@
                   left = "${subnet}.1";
                   right = "${subnet}.2";
                 }
-              ) (links ++ [ { to = "server"; } ]);
+              ) links;
               segment = builtins.elemAt segments;
-              path = lib.take count segments;
+              path = segments;
               interface =
                 link: address: via: destinations:
                 lib.nameValuePair link.iface (
@@ -138,16 +137,15 @@
                 );
             in
             assert lib.assertMsg (
-              count >= 1 && count <= 254 && (lib.last links).to == "origin"
-            ) "A measurement topology must have 1–254 links ending at origin";
+              count >= 1 && count <= 254 && (lib.last links).to == "server"
+            ) "A measurement topology must have 1–254 links ending at server";
             assert lib.assertMsg (
               lib.all (node: builtins.match "[a-z][a-z0-9_-]*" node != null) nodes
               && builtins.length (lib.unique nodes) == builtins.length nodes
             ) "Measurement topology node names must be distinct, shell-safe names";
             {
               clientNeighbor = (segment 0).right;
-              originAddress = (segment (count - 1)).right;
-              originLocal = (segment count).left;
+              serverAddress = (segment (count - 1)).right;
               physicalConnections = map (link: {
                 nodes = [
                   link.to
@@ -196,11 +194,10 @@
                     {
                       workDir = node;
                       networking.interfaces = builtins.listToAttrs (
-                        # The producer's local subnet is not routed through the chain.
                         lib.optional (i > 0) (
                           interface left left.right left.left (lib.optionals (i <= count) (lib.take (i - 1) path))
                         )
-                        ++ lib.optional (i <= count) (interface right right.left right.right (lib.drop (i + 1) path))
+                        ++ lib.optional (i < count) (interface right right.left right.right (lib.drop (i + 1) path))
                       );
                     }
                     // lib.optionalAttrs (i > 0 && i < count) {
@@ -224,6 +221,15 @@
             installPhase = "install -Dm755 measure-player $out/bin/measure-player";
             meta.mainProgram = "measure-player";
           };
+          remote = import ./remote.nix {
+            inherit
+              pkgs
+              lib
+              workloads
+              player
+              ;
+            moq = moqPackages.moq-cli;
+          };
           duration = 10;
           playerTimeout = duration + 45;
           play = "timeout ${toString playerTimeout}s measure-player";
@@ -234,19 +240,25 @@
           '';
           encode = command: options: ''
             # Length-prefixed NALs keep encoder and fMP4 sample sizes equal for the exporter.
-            ${command} -nostdin -y -v error -xerror \
-              ${options} \
-              -stats_enc_post /tmp/video-enc -stats_enc_post_fmt '{n} {tb} {pts} {dts} {size} {key}' \
-              -stats_mux_pre /tmp/video-mux -stats_mux_pre_fmt '{n} {tb} {pts} {dts} {size} {key}' \
+            ${command} ${lib.escapeShellArgs workloads.ffmpegCommonArgs} \
+              ${lib.escapeShellArgs options} \
+              ${
+                lib.escapeShellArgs (
+                  workloads.ffmpegStatsArgs {
+                    encoder = "/tmp/video-enc";
+                    mux = "/tmp/video-mux";
+                  }
+                )
+              } \
               ${muxOptions}
           '';
           simplexWorkload = {
             playVideo = "exec ${play} ${playerFiles}";
-            encoder = encode "exec ffmpeg" movieOptions;
+            encoder = encode "exec ffmpeg" workloads.simplexEncoderArgs;
           };
           duplexWorkload = {
-            clientMoqArgs = ''--pub game --pub "game--input#passive&datagram" --in "game--input#file=/tmp/input"'';
-            serverMoqArgs = ''--sub "game--input#filter=next-group-start" --out "game--input#file=/tmp/input"'';
+            clientMoqArgs = workloads.clientDuplexArgs ++ [ "game--input#file=/tmp/input" ];
+            serverMoqArgs = workloads.publisherDuplexArgs ++ [ "game--input#file=/tmp/input" ];
             playVideo = ''
               trap 'kill "''${player_pid:-}" "''${probe_pid:-}" 2>/dev/null || true; touch .player-done' EXIT
               # Keep the publisher's input open while the final probes drain.
@@ -265,14 +277,9 @@
               wait "$probe_pid"
               wait "$player_pid"
             '';
-            encoder =
-              encode "ffmpeg" ''
-                -f rawvideo -pixel_format gray -video_size 1280x720 -framerate 60 -i /tmp/video-raw \
-                -map 0:v:0 -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -sc_threshold 0 -bf 0 \
-                -pix_fmt yuv420p -b:v 6M -maxrate 8M -bufsize 2M -threads 2 -x264-params annexb=0''
-              + ''
-                touch .encoder-done
-              '';
+            encoder = encode "ffmpeg" (workloads.duplexEncoderArgs "/tmp/video-raw") + ''
+              touch .encoder-done
+            '';
             serverScripts.renderer.exec = ''
               exec python3 ${./synthetic-input.py} render /tmp/input render.jsonl \
                 --stop-file .render-stop > /tmp/video-raw
@@ -329,7 +336,7 @@
             name: network: split: duplex:
             let
               workload = if duplex then duplexWorkload else simplexWorkload;
-              clientPeer = if split then network.clientNeighbor else network.originAddress;
+              clientPeer = if split then network.clientNeighbor else network.serverAddress;
               relay = upstream: metricsEnv + relayCommand "exec moq --backend quiche" upstream duplex;
               topology = pkgs.writeText "topology.json" (
                 builtins.toJSON {
@@ -339,13 +346,12 @@
                       network.physicalConnections
                     else
                       [
-                        (lib.head network.physicalConnections)
                         {
                           nodes = [
-                            "origin"
+                            "server"
                             "client"
                           ];
-                          physical_links = lib.concatMap (c: c.physical_links) (lib.tail network.physicalConnections);
+                          physical_links = lib.concatMap (c: c.physical_links) network.physicalConnections;
                         }
                       ];
                 }
@@ -393,12 +399,12 @@
               scripts = workload.scripts or { };
               nodes = lib.recursiveUpdate network.nodes (
                 {
-                  origin.scripts.main.exec = relay null;
                   client.scripts = {
                     moq.exec = metricsEnv + ''
                       exec moq --backend quiche --connect https://${clientPeer} --cache-depth ${toString cacheDepth} \
-                        --sub "tos--video#filter=next-group-start" \
-                        --out "tos--video#file=/tmp/sv.mp4" ${workload.clientMoqArgs or ""}
+                        ${lib.escapeShellArgs workloads.clientBaseArgs} \
+                        "tos--video#file=/tmp/sv.mp4" \
+                        ${lib.escapeShellArgs (workload.clientMoqArgs or [ ])}
                     '';
                     main = {
                       await = true;
@@ -416,9 +422,10 @@
                       # The jail launcher can exit before MoQ finishes flushing its qlog.
                       trap ':' INT TERM
                       trap 'touch .moq-done' EXIT
-                      moq --backend quiche --connect https://${network.originLocal} --pub tos --cache-depth ${toString cacheDepth} \
-                        --pub "tos--video#passive" \
-                        --in "tos--video#file=/tmp/pv.mp4" ${workload.serverMoqArgs or ""}
+                      moq --backend quiche --listen 443 --cache-depth ${toString cacheDepth} \
+                        ${lib.escapeShellArgs workloads.publisherBaseArgs} \
+                        "tos--video#file=/tmp/pv.mp4" \
+                        ${lib.escapeShellArgs (workload.serverMoqArgs or [ ])}
                     '';
                     ffmpeg.exec = workload.encoder;
                     collect.exec = ''
@@ -472,6 +479,9 @@
         {
           devShells.default = pkgs.mkShell {
             packages = [
+              inputs'.nix-run-remote.packages.default
+              pkgs.openssh
+              pkgs.opentofu
               pkgs.python3
               pkgs.zstd
             ];
@@ -484,6 +494,7 @@
             mermaid = nixnet.mkMermaid (smoke "quiche" moqPackages.moq-cli);
             mermaid-svg = nixnet.mkMermaidSvg (smoke "quiche" moqPackages.moq-cli);
           }
+          // remote
           // measurements
           // multipath;
           checks.measurement-chain =
@@ -513,7 +524,7 @@
                     loss.random.percent = 0.05;
                   };
                 }
-                { to = "origin"; }
+                { to = "server"; }
               ];
               direct = measurement "test-direct" network false false;
               split = measurement "test-split" network true true;
@@ -553,7 +564,56 @@
             assert lib.hasInfix "https://10.0.1.2" split.nodes.client.scripts.moq.exec;
             assert lib.hasInfix "https://10.0.2.2" split.nodes.relay1.scripts.main.exec;
             assert lib.hasInfix "https://10.0.3.2" split.nodes.relay2.scripts.main.exec;
+            assert lib.hasInfix "--listen 443" direct.nodes.server.scripts.main.exec;
+            assert !lib.hasInfix "--connect" direct.nodes.server.scripts.main.exec;
             pkgs.runCommand "measurement-chain" { } "touch $out";
+
+          checks.remote-process-group =
+            pkgs.runCommand "remote-process-group"
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.procps
+                ];
+              }
+              ''
+                worker_file=$(mktemp)
+                ${pkgs.coreutils}/bin/timeout --signal=TERM --kill-after=10s 30s \
+                  ${pkgs.bash}/bin/bash ${./test-role-group.sh} ${./kill-role-group.sh} "$worker_file" &
+                check_pid=$!
+                for ((i = 0; i < 100; i++)); do
+                  [[ -s "$worker_file" ]] && break
+                  kill -0 "$check_pid" 2>/dev/null || break
+                  sleep 0.05
+                done
+                if [[ ! -s "$worker_file" ]]; then
+                  echo "TERM-resistant worker did not start" >&2
+                  kill -KILL -- "-$check_pid" 2>/dev/null || true
+                  wait "$check_pid" 2>/dev/null || true
+                  exit 1
+                fi
+                worker_pid=$(<"$worker_file")
+                for ((i = 0; i < 150; i++)); do
+                  state=$(ps -o stat= -p "$worker_pid" 2>/dev/null || true)
+                  [[ -z "$state" || "$state" == Z* ]] && break
+                  sleep 0.1
+                done
+                state=$(ps -o stat= -p "$worker_pid" 2>/dev/null || true)
+                if [[ -n "$state" && "$state" != Z* ]]; then
+                  echo "TERM-resistant worker survived the role-group kill" >&2
+                  kill -KILL -- "-$check_pid" 2>/dev/null || true
+                  exit 1
+                fi
+                set +e
+                wait "$check_pid"
+                status=$?
+                set -e
+                if (( status != 137 )); then
+                  echo "expected the role group to receive SIGKILL, got $status" >&2
+                  exit 1
+                fi
+                touch "$out"
+              '';
         };
     };
 }

@@ -268,7 +268,7 @@ def track_streams(sender, receiver, apps):
 
 
 def subgroup_direction(sender, receiver, apps, sent, received, reverse_sent, reverse_received,
-                       repeated, shared_clock):
+                       repeated):
     tx, rx, streams = track_streams(sender, receiver, apps)
     reset_sent = stream_signals(sent, "reset_stream")
     reset_received = stream_signals(received, "reset_stream")
@@ -284,7 +284,7 @@ def subgroup_direction(sender, receiver, apps, sent, received, reverse_sent, rev
             continue
         txs, rxs = [tx[i] for i in ids if i in tx], [rx[i] for i in ids if i in rx]
         latencies, resets, stops, repeated_streams = [], [], [], []
-        can_time = shared_clock and sender.anchor is not None and receiver.anchor is not None and has_tx and has_rx
+        can_time = sender.anchor is not None and receiver.anchor is not None and has_tx and has_rx
         for sid in ids:
             lhs, rhs = tx.get(sid), rx.get(sid)
             stream = lhs or rhs
@@ -340,7 +340,7 @@ def datagram_side(trace, apps, side, event_name, track):
     return [e for e in events if e.get("local_cid") in (None, trace.cid)]
 
 
-def datagram_track(sender, receiver, apps, track, shared_clock):
+def datagram_track(sender, receiver, apps, track, time_key):
     sent = datagram_side(sender, apps, "tx", "datagram_send", track)
     received = datagram_side(receiver, apps, "rx", "datagram_received", track)
     if sent is received is None:
@@ -351,21 +351,23 @@ def datagram_track(sender, receiver, apps, track, shared_clock):
         for event in events:
             key = (event.get("group_id"), event.get("object_id"))
             time = event.get("monotonic_us")
+            previous = found.get(key, {})
+            previous_time = previous.get("monotonic_us")
             if None not in key and (key not in found or (time is not None and
-                                                        (found[key] is None or time < found[key]))):
-                found[key] = time
-        return found
+                                                        (previous_time is None or time < previous_time))):
+                found[key] = event
+        return {key: event.get(time_key) for key, event in found.items()}
 
     submitted = [e for e in sent or [] if e.get("outcome") == "submitted"]
     tx, rx = first_times(submitted), first_times(received or [])
     have_both = sent is not None and received is not None
-    latencies = [rx[k] - tx[k] for k in tx.keys() & rx.keys()
-                 if tx[k] is not None and rx[k] is not None and rx[k] >= tx[k]]
+    latencies = ([rx[k] - tx[k] for k in tx.keys() & rx.keys()
+                  if tx[k] is not None and rx[k] is not None and rx[k] >= tx[k]])
     return dict(delivery="datagram", submitted=len(submitted) if sent is not None else None,
                 local_send_drops=sum(e.get("outcome") == "dropped" for e in sent) if sent is not None else None,
                 received=len(received) if received is not None else None,
                 submitted_not_observed_at_peer=len(tx.keys() - rx.keys()) if have_both else None,
-                submission_to_receive_us=distribution(latencies) if shared_clock and have_both else None)
+                submission_to_receive_us=distribution(latencies) if have_both else None)
 
 
 def report(root, horizon):
@@ -412,9 +414,10 @@ def report(root, horizon):
         for i, (sender, receiver) in enumerate(((a, b), (b, a))):
             quic, repeated = quic_direction(sender, receiver, sent[i])
             tracks, unknown = subgroup_direction(sender, receiver, apps, sent[i], received[1 - i], sent[1 - i],
-                                                 received[i], repeated, shared_clock)
+                                                 received[i], repeated)
             for track in sorted(datagram_tracks):
-                datagrams = datagram_track(sender, receiver, apps, track, shared_clock)
+                datagrams = datagram_track(sender, receiver, apps, track,
+                                           "monotonic_us" if shared_clock else "observed_us")
                 if datagrams is not None and track not in tracks:
                     tracks[track] = datagrams
             directions.append({"from": sender.node, "to": receiver.node, "quic": quic, "tracks": tracks,

@@ -106,25 +106,25 @@ nix run ./moq_cli/nixnet#measure-leo-simplex-split
 Both targets use **one physical topology**:
 
 ```text
-player (client) -- LEO -- relay node 1 (relay) -- Internet -- origin -- producer (server)
+player (client) -- LEO -- relay node 1 (relay) -- Internet -- publisher (origin)
 ```
 
 - LEO: 16 ms RTT (8 ms each direction), independent 0.05% packet loss
   in each direction.
 - Internet: 16 ms RTT (8 ms each direction), no added loss.
-- Producer–origin: a local veth with no added impairment.
 - `direct`: relay node 1 only forwards IP; the player connects to the origin.
 - `split`: relay node 1 also runs a MoQ relay; the player connects to it and
   it connects to the origin. Each segment has independent QUIC recovery.
-- In both modes the producer actively connects to and publishes to the origin.
+- In both modes the publisher is the origin and serves its local track on a
+  listening MoQ socket. Its artifacts are in `server/`.
 
 These are single-path quiche/WebTransport runs, not MPQUIC. These two targets use the
 hash-pinned 1920-pixel Tears of Steel movie, looping at the end. The producer
 publishes only video, re-encoded as H.264 at its native resolution and frame
 rate, with a maximum keyframe interval of 20 frames and no B-frames.
 FFmpeg flushes one MP4 fragment per frame, without waiting for a keyframe.
-Encoder and cache settings are the same in both modes. The shared `cacheDepth`
-in [`flake.nix`](flake.nix) sets all NixNet MoQ caches to 512 objects per track
+Encoder and cache settings are the same in both modes. The shared commands set
+all MoQ caches to 512 objects per track
 (about 8.5 seconds of 60 fps video, if the payload buffer fits). Choose the
 same playback profile and target when comparing modes. No bandwidth cap or
 variable delay is added to the LEO topology. Link impairments use NixNet's
@@ -215,10 +215,10 @@ specific packet loss.
 
 Add a named link list to [`topologies.nix`](topologies.nix). The first link
 starts at `client`; each link's `to` becomes the next link's starting node.
-End at `origin`. Use distinct lowercase node names and omit `netem` for an
-unshaped link. NixNet applies link-level `netem` in both directions. The
-`delayMs` value is one-way, and `loss.random.percent` is a percentage. The
-unimpeded producer link is added automatically. The generator copies
+End at `server`, the publisher and origin. Use distinct lowercase node names
+and omit `netem` for an unshaped link. NixNet applies link-level `netem` in
+both directions. The `delayMs` value is one-way, and `loss.random.percent`
+is a percentage. The generator copies
 `netem.extraArgs` to both endpoint interfaces because NixNet only accepts it
 there. For custom delay in `extraArgs`, omit `delayMs` on that link. No node
 scripts or routes need to be copied.
@@ -236,13 +236,113 @@ use the same player arguments in both runs. For example, pass
 `-- --profile low-latency --target-ms 150` to use a 150 ms player target. This
 does not change the duplex input metric's fixed 50 ms reporting threshold.
 
+## Distributed duplex measurement
+
+The distributed runner uses the same packaged MoQ, FFmpeg and player commands
+as local NixNet. Only the orchestration and routing differ. The publisher is
+the listening origin. The client can connect directly or through relays.
+The default AWS stack has a `c7i.large` relay in Frankfurt (`eu-central-1`)
+and a `c7i.xlarge` publisher in Stockholm (`eu-north-1`); the client runs on
+`testbed-02` in the `stl2` network namespace.
+
+The `testbed-02-stl2` SSH alias reaches a socket-activated `sshd` through
+`/run/ssh-stl2.sock`. The controller on `testbed-02` connects through `socat`
+locally; the laptop reaches the same socket by running `socat` over its
+normal `testbed-02` SSH connection. Each machine has its own `~/.ssh/stl2`
+key. There is no SSH TCP listener in `stl2`. To check the login from either
+machine, run `ssh testbed-02-stl2 'readlink /proc/self/ns/net'`.
+
+Copy [`terraform.tfvars.example`](cloud/aws/terraform.tfvars.example) to
+`moq_cli/nixnet/cloud/aws/terraform.tfvars` and set your current public IPv4
+controller's IPv4 CIDR (for example `198.51.100.10/32`) and its SSH public key
+path. By default, both VMs allow public UDP 1024–65535 and TCP 22 from that
+CIDR. Change the ingress rules in the same config if needed.
+
+Use existing AWS CLI credentials for an identity with permission to provision
+and delete EC2 instances and their VPC networking, security groups, tags and
+imported key pairs in both regions. Check which identity is active:
+
+```sh
+aws sts get-caller-identity
+```
+
+If you use a named profile, run `export AWS_PROFILE=your-profile` first and
+keep it set in the shell where you run OpenTofu. If you have not configured
+credentials yet, follow the
+[AWS CLI authentication instructions](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html);
+avoid using root-user access keys. IAM Identity Center users can instead run
+`aws configure sso --profile moq-lab` once, then
+`aws sso login --profile moq-lab` and `export AWS_PROFILE=moq-lab`.
+The identity check confirms that credentials work, not that they have all
+the required permissions.
+
+Configure the measurement controller's SSH identity in OpenSSH. Only the
+public key goes in OpenTofu's configuration. The client endpoint's
+`~/.ssh/stl2` key is separate from the AWS credentials. The controller connects
+in batch mode and records new host keys in OpenSSH's configured known-hosts
+file. Changed keys are rejected. To verify a host's identity before the first
+connection, add its verified key to that file before running the controller.
+
+From the repository root on the provisioning machine:
+
+```sh
+tofu -chdir=moq_cli/nixnet/cloud/aws init
+tofu -chdir=moq_cli/nixnet/cloud/aws apply
+tofu -chdir=moq_cli/nixnet/cloud/aws output -json inventory > aws-inventory.json
+scp aws-inventory.json testbed-02:aws-inventory.json
+```
+
+Keep the OpenTofu state on the provisioning machine for teardown. Run the
+measurement controller from a checkout on a Linux host with the same CPU
+architecture as the workload hosts. On `testbed-02`, run the controller in
+the default network namespace.
+
+```sh
+nix develop ./moq_cli/nixnet
+./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --seconds 10
+```
+
+For custom hosts, provide a full inventory. `relay_chain` lists the relays
+from the publisher towards the client; use `[]` for a direct run and omit
+relay entries. The optional client entry defaults to `testbed-02-stl2`.
+`ssh` is the management target and `endpoint` is the IPv4 address or
+hostname MoQ peers connect to. Use `clock_ssh` if chrony is reachable
+through a different SSH endpoint on the same host. The runner samples `testbed-02-stl2`
+through the host namespace, or locally if the controller is on `testbed-02`.
+
+```json
+{
+  "nodes": {
+    "origin": {"role": "publisher", "ssh": "publisher-a", "endpoint": "192.0.2.10", "port": 8080},
+    "relay-a": {"role": "relay", "ssh": "relay-a", "endpoint": "192.0.2.20", "port": 8080},
+    "player": {"role": "client", "ssh": "testbed-02-stl2"}
+  },
+  "relay_chain": ["relay-a"]
+}
+```
+
+The controller stages all roles in parallel with `nrr --no-exec` before
+starting any workload. It then uses foreground SSH sessions through `nrr`.
+Closing a session's input tells its role to stop; each remote supervisor
+also has a runtime deadline in case the connection drops. Results and
+retrieved artifacts are written to `moq_cli/nixnet/results/moq-cloud-*/`.
+Remote logs and Nix GC roots are kept under `~/.cache/moq-cloud/`.
+
+The AWS VMs synchronize with the Amazon Time Sync Service at
+`169.254.169.123`. The runner saves `chronyc` diagnostics and each node's
+estimated error before and after the measurement. It warns if a sample is
+unavailable or a relevant pair's combined bound exceeds 1 ms. The reports
+still compute cross-host wall-clock measurements; client-local
+probe-to-playback uses the client's monotonic clock.
+
 ## Offline checks
 
 `nix flake check ./moq_cli/nixnet` from the repository root checks generated
 routes and relay placement for a two-relay chain.
 
-Offline checks: `python3 -m unittest -v test_export test_summary test_connections` and
+Offline checks: `python3 -m unittest -v test_clock_sync test_export test_summary test_connections` and
 `python3 test-synthetic-input.py` from this directory.
+Check the distributed controller with `python3 -m unittest discover -s cloud`.
 `test-measure-player.py /path/to/measure-player` additionally checks
 FIFO playback, packet offsets, adaptive profiles, and marker decoding after
 H.264 encoding; it requires `ffmpeg` and `ffprobe` on `PATH`.

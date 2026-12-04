@@ -13,7 +13,9 @@ timestamps. Media ticks are converted using the accompanying time base or
 timescale. An empty CSV cell means not applicable, unavailable, or not joined;
 it is not zero. Raw JSONL records can omit inapplicable fields or use `null`.
 Fields named `monotonic_us` or ending in `_mono_us` instead use the monotonic
-clock; comparisons across nodes require a shared clock.
+clock. On runs marked `shared_clock: false`, cross-node application timing uses
+wall-clock timestamps. Qlog comparisons use UTC reference times. Clock-health
+warnings describe uncertainty but do not suppress available timing results.
 
 ## `buffers.csv`
 
@@ -80,7 +82,7 @@ track and exact payload byte offset in the client's fMP4 stream.
 | `played_us` | Client player consumes the frame for headless presentation; no display or scan-out is measured. Blank for drops. |
 | `media_pts_us` | Client decoder's best-effort presentation timestamp converted to media microseconds. |
 | `duration_us` | Duration used by the player, from the decoded frame or the nominal frame rate if the duration is absent or too large. |
-| `latency_us` | `played_us - encoded_us`: server encoder-stat observation to headless presentation. |
+| `latency_us` | `played_us - encoded_us`: server encoder-stat observation to headless presentation. Blank when a required timestamp is unavailable; clock-health warnings do not suppress it. |
 | `playout_lateness_us` | `played_us - playout_due_us`: presentation time minus the player's deadline. |
 | `played_interval_us` | Elapsed wall time between adjacent played source packets eligible for jitter measurement. |
 | `jitter_us` | `played_interval_us` minus the difference between the two scheduled presentation times. Only for consecutive source sequence numbers, both played, with increasing media and scheduled times and no intervening reported underrun. Signed; not packet-arrival jitter. |
@@ -113,6 +115,7 @@ prints those objects as a JSON array.
 | `percentile_method` | Linear interpolation between sorted samples at index `(n - 1) * p`. |
 | `horizon_source` | `measurement`: time window comes from the player's single `measurement` event. |
 | `profile`, `target_us` | Copied from that player event. Historical runs keep the name they originally recorded. |
+| `clock_sync` | Cloud-only copy of `topology.json` clock samples and error metadata. Unhealthy or over-budget clocks generate warnings, not timing filters. |
 | `tracks` | Object keyed by track name. Each value has the fields below. |
 | `moq_connections` | Per-connection and per-direction report from raw qlogs and application events, described below. |
 | `duplex` | End-to-end synthetic input and reaction metrics, present only for duplex workloads. |
@@ -168,11 +171,11 @@ matched trace. `null` means unavailable evidence, not an observed zero.
 | `logical_subgroups_sent`, `streams_opened` | Distinct group/subgroup pairs and distinct stream IDs with a sender subgroup header. More than one stream can carry a subgroup. The first object ID resolves an implicit subgroup ID when observed. |
 | `streams_with_fin_sent`, `streams_with_reset_sent`, `streams_with_stop_sending_received` | Distinct streams with the corresponding frame logged at the media sender. A FIN sent is not confirmation of delivery. |
 | `object_headers_queued`, `object_headers_parsed`, `object_payloads_completed` | Distinct object IDs per stream at sender header creation, receiver header parsing, and receiver payload completion respectively. Queuing a header is not sending it on the wire. |
-| `header_to_payload_complete_us` | Distribution for matched sender header and receiver completion records when a common clock is known and both qlogs have a clock reference. Includes sender queuing time. |
+| `header_to_payload_complete_us` | Distribution for matched sender header and receiver completion records when both qlogs have a clock reference. Includes sender queuing time; clock-health warnings do not suppress it. |
 | `repeated_stream_bytes`, `streams_with_repeated_bytes` | Same repeated bytes as in `quic`, restricted to the track, with a breakdown by stream and subgroup. |
 | `resets`, `stop_sending` | One record per observed stream and signal. Each includes the initiator, stream/group/subgroup IDs, first logged send time, reception evidence, raw error code and decoded WebTransport/MoQ code. A reset also lists queued objects whose headers were never parsed, and parsed objects without payload completion **on that stream**. It does not imply the object couldn't arrive on another stream. `local_cause` is `null`: the wire code does not identify a cache eviction or other local policy decision. |
 | `submitted`, `local_send_drops`, `received` | Datagram application event counts. Old logs without a connection ID are only used when the track and direction map to one local connection. |
-| `submitted_not_observed_at_peer`, `submission_to_receive_us` | Submitted datagram locations with no matching receiver event, and elapsed time between first submission and first receipt where a shared monotonic clock is known. Missing receipt is not a confirmed wire drop. |
+| `submitted_not_observed_at_peer`, `submission_to_receive_us` | Submitted datagram locations with no matching receiver event, and elapsed time between first submission and first receipt. Cloud timing uses app wall-clock timestamps; shared-clock local runs retain monotonic timing. Clock-health warnings do not suppress timing. Missing receipt is not a confirmed wire drop. |
 
 ## `server/source.jsonl`
 
@@ -235,7 +238,8 @@ sampled at process start.
 exists. It joins application events on `game--input` by group and object
 location, and render/playout by exact probe ID. A played marker must match
 both `frame_id` and `probe_id` in a render record. The earliest event by
-monotonic timestamp is selected at each stage. Missing evidence stays blank.
+monotonic timestamp is selected at each stage; distributed submission/receive
+elapsed times use app wall-clock timestamps. Missing evidence stays blank.
 
 | Field | Measurement |
 | --- | --- |
@@ -244,7 +248,8 @@ monotonic timestamp is selected at each stage. Missing evidence stays blank.
 | `ingested_mono_us`, `admitted` | First local line-ingest time and cache admission result. |
 | `send_outcome`, `send_mono_us` | First successful submission and its time, or first dropped send if no submission exists. |
 | `received`, `first_received_mono_us` | Whether a server datagram-receive event exists, and the time of its first occurrence. Receipt precedes cache insertion. |
-| `generation_to_first_receive_us`, `submission_to_first_receive_us` | Elapsed time to first receipt from generation and successful submission, respectively. Blank if either timestamp is missing or out of order. |
+| `generation_to_first_receive_us`, `submission_to_first_receive_us` | Elapsed time to first receipt from generation and successful submission, respectively. Cloud runs omit generation-to-receive because the generator has no wall-clock timestamp; cloud submission-to-receive uses `observed_us` whenever timestamps are available and ordered. |
+| `send_observed_us`, `first_received_observed_us` | Cloud-only app wall-clock timestamps used for submission-to-receive timing. |
 | `received_on_time` | Whether submission-to-receipt is at most 50,000 µs; blank if that elapsed time is unavailable. |
 | `first_rendered_frame_id`, `first_rendered_mono_us` | First rendered frame carrying the probe ID and its render time. |
 | `first_played_frame_id`, `first_played_mono_us` | First headlessly played frame carrying the probe ID with a matching render record, and its player monotonic time. |
@@ -265,7 +270,7 @@ requires the client and server app logs and `server/render.jsonl`.
 | `rendered`, `received_not_rendered`, `played`, `rendered_not_played` | Counts of probes with a render time, received without a render time, matched to a played frame, and rendered without a matched played frame. A probe can be superseded before rendering or its frames may not be played. |
 | `renderer_missed_ticks` | Sum of `missed_ticks` across render records. |
 | `played_markers.matched`, `played_markers.invalid`, `played_markers.unmatched` | Played frame counts with a marker matching a render pair, missing or non-integer marker IDs, and integer IDs without a matching render pair. |
-| `generation_to_first_receive_us`, `submission_to_first_receive_us`, `generation_to_first_play_us` | Distributions of available nonnegative per-probe elapsed times; the last uses `play_latency_us`. |
+| `generation_to_first_receive_us`, `submission_to_first_receive_us`, `generation_to_first_play_us` | Distributions of available nonnegative per-probe elapsed times. Cloud summaries omit generation-to-receive without a generation wall timestamp; generation-to-play uses client monotonic time. |
 
 ## Qlogs
 
@@ -294,7 +299,7 @@ The raw files use sequential qlog records, not plain JSONL.
 | `run.json`: `host.mem.total_mb`, `host.mem.transparent_hugepages` | Host memory in MiB and the active transparent huge pages mode at launch. |
 | `run.json`: `host.sysctl` | Host network sysctl snapshot, not per-node network configuration or packet measurements. |
 | `client/player-args` | NUL-delimited CLI arguments forwarded by the launcher, present only when player arguments were supplied. |
-| `topology.json` | Expected MoQ connections, their underlying physical links, and whether the nodes share a clock. Generated from the NixNet configuration, not measured link statistics. |
+| `topology.json` | Expected MoQ connections, their underlying physical links, and whether the nodes share a clock. Cloud runs include before/after clock samples per host, `clock_sync.max_pair_error_us`, and `clock_sync.node_error_us` for every measurement node; each node value is the maximum sample error or `null` when unavailable or unhealthy. The controller warns once for missing node values and for each distinct connection or server–client endpoint pair whose error sum exceeds the limit. These warnings do not gate wall-clock timing. Metadata comes from the NixNet configuration and clock samples, not measured link statistics. |
 
 Some NixNet versions can emit invalid JSON in `run.json` for sysctl values such
 as bare `00`. The measurement exporter and summary do not read this file.

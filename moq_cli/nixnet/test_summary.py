@@ -192,6 +192,54 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(rows[9]["received"], "True")
         self.assertEqual(rows[9]["first_received_mono_us"], "")
 
+    def test_cloud_timing_is_warning_only_and_playback_remains_monotonic(self):
+        for server_error, client_error in ((200, 100), (200, 200), (None, None)):
+            with self.subTest(server_error=server_error, client_error=client_error), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixture(root)
+                topology = dict(shared_clock=False)
+                if server_error is not None:
+                    topology["clock_sync"] = dict(
+                        max_pair_error_us=300,
+                        node_error_us=dict(server=server_error, relay=0, client=client_error))
+                (root / "topology.json").write_text(json.dumps(topology))
+                (root / "client/probes.jsonl").write_text(json.dumps(dict(
+                    probe_id=1, group_id=0, generated_mono_us=100)) + "\n")
+                (root / "client/app.jsonl").write_text(json.dumps(dict(
+                    event="datagram_send", track="game--input", group_id=0, object_id=0,
+                    outcome="submitted", monotonic_us=9000, observed_us=1_000_000)) + "\n")
+                (root / "server").mkdir(exist_ok=True)
+                (root / "server/app.jsonl").write_text(json.dumps(dict(
+                    event="datagram_received", track="game--input", group_id=0, object_id=0,
+                    monotonic_us=2, observed_us=1_050_000)) + "\n")
+                (root / "server/render.jsonl").write_text(json.dumps(dict(
+                    probe_id=1, frame_id=42, rendered_mono_us=1500)) + "\n")
+                with (root / "client/player.jsonl").open("a") as output:
+                    output.write(json.dumps(dict(
+                        event="playout", track="video", outcome="played", probe_id=1, frame_id=42,
+                        played_mono_us=2000, played_us=1_050_000)) + "\n")
+
+                result = summarize(root)
+                duplex = result["duplex"]
+                with (root / "probes.csv").open(newline="") as source:
+                    probe, = csv.DictReader(source)
+                if server_error is not None:
+                    self.assertEqual(result["clock_sync"]["max_pair_error_us"], 300)
+                self.assertEqual(duplex["received"], 1)
+                self.assertEqual(duplex["received_on_time"], 1)
+                self.assertEqual(duplex["received_timing_unknown"], 0)
+                self.assertEqual(duplex["submission_to_first_receive_us"]["count"], 1)
+                self.assertEqual(duplex["submitted_on_time_fraction"], 1)
+                self.assertEqual(result["tracks"]["video"]["encoder_to_play_us"]["count"], 5)
+                self.assertEqual(result["tracks"]["video"]["encoder_to_decoded_ready_us"]["count"], 6)
+                self.assertNotIn("generation_to_first_receive_us", duplex)
+                self.assertEqual(duplex["generation_to_first_play_us"], distribution([1900]))
+                self.assertEqual(probe["first_received_mono_us"], "2")
+                self.assertEqual(probe["first_received_observed_us"], "1050000")
+                self.assertEqual(probe["submission_to_first_receive_us"], "50000")
+                self.assertEqual(probe["generation_to_first_receive_us"], "")
+
     def test_underrun_transitions_and_horizon_clipping(self):
         def event(time, state):
             return dict(observed_us=time, underrun=state)
