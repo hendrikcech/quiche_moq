@@ -171,6 +171,21 @@ actual playout.
 Repeat alternating modes before attributing differences to relaying rather
 than random loss or startup timing.
 
+Compare remote repetitions in a PDF (the development shell supplies Polars
+and Matplotlib):
+
+```sh
+nix develop ./moq_cli/nixnet --command python3 moq_cli/nixnet/reporting/compare.py \
+  -o moq_cli/nixnet/results/comparison.pdf \
+  moq_cli/nixnet/results/moq-remote-stl2_fra_sto-*
+```
+
+The report groups remote run directory names by topology and mode and detects
+duplex from the summary. It uses `tos--video`, pools valid frame/probe timing
+samples, and plots counts and repeated bytes once per run and connection.
+Incomplete runs and unavailable connection measurements produce warnings.
+Percentiles use linear interpolation. The input files are not changed.
+
 The MoQ fMP4 writer preserves source timestamps by default. Its opt-in
 `moq --pace-fmp4-output` flag rewrites timestamps based on cache backlog
 without changing byte emission timing. Leave it off for transport comparisons

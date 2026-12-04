@@ -482,7 +482,7 @@
               inputs'.nix-run-remote.packages.default
               pkgs.openssh
               pkgs.opentofu
-              pkgs.python3
+              (pkgs.python3.withPackages (ps: [ ps.matplotlib ps.polars ]))
               pkgs.zstd
             ];
           };
