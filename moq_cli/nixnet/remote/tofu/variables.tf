@@ -12,30 +12,40 @@ variable "nodes" {
     instance_type = string
     port          = optional(number, 8080)
   }))
-  default = {
-    relay-frankfurt = {
-      role          = "relay"
-      region        = "eu-central-1"
-      instance_type = "c7i.large"
-    }
-    publisher-stockholm = {
-      role          = "publisher"
-      region        = "eu-north-1"
-      instance_type = "c7i.xlarge"
-    }
-  }
-
   validation {
-    condition = sort([for node in values(var.nodes) : node.role]) == tolist(["publisher", "relay"]) && alltrue([
-      for name, node in var.nodes :
-      can(regex("^[A-Za-z0-9][A-Za-z0-9-]{0,62}$", name)) &&
-      contains(["relay", "publisher"], node.role) &&
-      can(regex("^[a-z]{2}(-[a-z0-9]+)+-[0-9]+$", node.region)) &&
-      trimspace(node.instance_type) != "" &&
-      node.port >= 1024 && node.port <= 65535 &&
-      node.port == floor(node.port)
-    ])
-    error_message = "Configure one relay and one publisher with stable names, AWS regions, instance types, and ports 1024-65535."
+    condition = (
+      length([for node in values(var.nodes) : node.role if node.role == "publisher"]) == 1 &&
+      alltrue([
+        for name, node in var.nodes :
+        can(regex("^[A-Za-z0-9][A-Za-z0-9-]{0,62}$", name)) &&
+        name != "client" &&
+        !(node.role == "relay" && contains(["server", "origin"], name)) &&
+        contains(["relay", "publisher"], node.role) &&
+        can(regex("^[a-z]{2}(-[a-z0-9]+)+-[0-9]+$", node.region)) &&
+        trimspace(node.instance_type) != "" &&
+        node.port >= 1024 && node.port <= 65535 &&
+        node.port == floor(node.port)
+      ])
+    )
+    error_message = "Configure one publisher and any relays with unique, non-reserved names, AWS regions, instance types, and ports 1024-65535."
+  }
+}
+
+variable "relay_chain" {
+  description = "Relay node keys ordered from publisher towards client."
+  type        = list(string)
+}
+
+variable "client" {
+  description = "Runtime client SSH configuration."
+  type = object({
+    role      = string
+    ssh       = string
+    clock_ssh = string
+  })
+  validation {
+    condition     = var.client.role == "client" && trimspace(var.client.ssh) != ""
+    error_message = "client must specify role client and a non-empty SSH target."
   }
 }
 

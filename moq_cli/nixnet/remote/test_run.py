@@ -6,12 +6,13 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 
-loader = importlib.machinery.SourceFileLoader("cloud_run", str(Path(__file__).with_name("run")))
+loader = importlib.machinery.SourceFileLoader("remote_run", str(Path(__file__).with_name("run")))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 run = importlib.util.module_from_spec(spec)
 sys.modules[loader.name] = run
@@ -26,7 +27,47 @@ clock_sources = run.clock_sources
 pinned_flake = run.pinned_flake
 
 
-class CloudRunTest(unittest.TestCase):
+class RemoteRunTest(unittest.TestCase):
+    def test_tofu_state_flag_follows_subcommand_only_for_stateful_calls(self):
+        with patch.object(run, "command") as command:
+            run.tofu("init", "-input=false")
+            run.tofu("output", "-json", "inventory", topology="stl2_fra_sto")
+            run.tofu("destroy", topology="stl2_fra_sto_us")
+        self.assertEqual(command.call_args_list[0].args,
+                         ("tofu", f"-chdir={run.STACK}", "init", "-input=false"))
+        self.assertEqual(command.call_args_list[1].args,
+                         ("tofu", f"-chdir={run.STACK}", "output",
+                          f"-state={run.STATE / 'stl2_fra_sto.tfstate'}", "-json", "inventory"))
+        self.assertEqual(command.call_args_list[2].args,
+                         ("tofu", f"-chdir={run.STACK}", "destroy",
+                          f"-state={run.STATE / 'stl2_fra_sto_us.tfstate'}"))
+
+    def test_named_inventory_adds_legacy_chain_and_checks_topology(self):
+        config = run.topology_config("stl2_fra_sto_us")
+        raw_nodes = {
+            name: {"role": node["role"], "host": "203.0.113.1", "user": "ubuntu",
+                   "region": node["region"], "port": 8080}
+            for name, node in config["nodes"].items()
+        }
+        config["client"] = {"role": "client", "ssh": "player", "clock_ssh": "player-host"}
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(run, "topology_config", return_value=config)):
+            path = Path(tmp) / "inventory.json"
+            path.write_text(json.dumps(raw_nodes))
+            nodes, chain = run.inventory(path, "stl2_fra_sto_us")
+            path.write_text(json.dumps({
+                "nodes": {**raw_nodes, "client": {"role": "client", "ssh": "other-player"}},
+                "relay_chain": chain,
+            }))
+            with self.assertRaisesRegex(ValueError, "client does not match topology"):
+                run.inventory(path, "stl2_fra_sto_us")
+        self.assertEqual(chain, ["relay-stockholm", "relay-frankfurt"])
+        self.assertEqual(nodes["client"]["ssh"], "player")
+        self.assertEqual(nodes["client"]["clock_ssh"], "player-host")
+
+    def test_topology_files_are_discovered(self):
+        self.assertEqual(run.topology_names(), ["stl2_fra_sto", "stl2_fra_sto_us"])
+
     def test_controller_ssh_adds_new_host_keys_in_batch_mode(self):
         with patch.object(run, "command") as command:
             run.ssh_target("ubuntu@host:2222", "printenv", "HOME")
@@ -53,21 +94,30 @@ class CloudRunTest(unittest.TestCase):
             self.assertEqual(popen.call_args.kwargs["env"]["TMPDIR"], "/tmp")
             self.assertIs(popen.call_args.kwargs["stdin"], run.subprocess.PIPE)
 
-    def test_staging_failure_reports_no_clock_warnings(self):
+    def test_staging_failure_keeps_named_results_without_clock_warnings(self):
         nodes = {"server": {"ssh": "server"}, "client": {"ssh": "client"}}
         stderr = io.StringIO()
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(run, "NIXNET", Path(tmp)),
+              patch.object(run, "datetime") as clock,
               patch.object(run, "pinned_flake", return_value="flake"),
               patch.object(run, "remote_home", return_value=Path("/home/user")),
-              patch.object(run, "stage_all", side_effect=RuntimeError("staging failed")),
+              patch.object(run, "stage_all", side_effect=RuntimeError("staging failed")) as stage,
               patch.object(run, "clock_samples") as clock_samples,
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr)):
+            clock.now.return_value = datetime(2026, 12, 4, 11, 11, 11, tzinfo=timezone.utc)
             with self.assertRaisesRegex(RuntimeError, "staging failed"):
-                run.measure(nodes, [], 20, None)
+                run.measure(nodes, [], 20, None, "split", "stl2_fra_sto_us")
+            with self.assertRaises(FileExistsError):
+                run.measure(nodes, [], 20, None, "split", "stl2_fra_sto_us")
 
-            topology_path, = Path(tmp).glob("results/*/topology.json")
-            self.assertNotIn("clock_sync", json.loads(topology_path.read_text()))
+            run_id = "stl2_fra_sto_us-split-20261204T111111Z"
+            topology_path = Path(tmp) / "results" / f"moq-remote-{run_id}" / "topology.json"
+            topology = json.loads(topology_path.read_text())
+            self.assertNotIn("clock_sync", topology)
+            self.assertEqual(topology["topology"], "stl2_fra_sto_us")
+            self.assertEqual(stage.call_args.args[3], run_id)
+            stage.assert_called_once()
         clock_samples.assert_not_called()
         self.assertEqual(stderr.getvalue(), "")
 

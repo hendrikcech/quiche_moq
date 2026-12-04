@@ -14,17 +14,18 @@ import subprocess
 import sys
 import tarfile
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
-CLOUD = Path(__file__).resolve().parent
-NIXNET = CLOUD.parent
+REMOTE_DIR = Path(__file__).resolve().parent
+NIXNET = REMOTE_DIR.parent
 ROOT = NIXNET.parent.parent
-STACK = CLOUD / "aws"
-STATE = STACK / ".terraform" / "moq-cloud"
-REMOTE = PurePosixPath(".cache/moq-cloud")
+STACK = REMOTE_DIR / "tofu"
+TOPOLOGIES = REMOTE_DIR / "topologies"
+STATE = STACK / ".state"
+LEGACY_STATES = (NIXNET / "cloud/aws/terraform.tfstate", STACK / "terraform.tfstate")
+REMOTE = PurePosixPath(".cache/moq-remote")
 DEFAULT_CLIENT = "testbed-02-stl2"
 CLOCK_PAIR_LIMIT_US = 1000
 REMOTE_DEADLINE_GRACE = 100
@@ -39,8 +40,27 @@ def command(*args, check=True, **kwargs):
     return subprocess.run(args, check=check, **kwargs)
 
 
-def tofu(*args, **kwargs):
-    return command("tofu", f"-chdir={STACK}", *args, **kwargs)
+def tofu(action, *args, topology=None, **kwargs):
+    state_arg = (f"-state={STATE / (topology + '.tfstate')}",) if topology else ()
+    return command("tofu", f"-chdir={STACK}", action, *state_arg, *args, **kwargs)
+
+
+def topology_names():
+    return sorted(path.name.removesuffix(".tfvars.json")
+                  for path in TOPOLOGIES.glob("*.tfvars.json"))
+
+
+def topology_config(name):
+    if name not in topology_names():
+        raise ValueError(f"unknown topology {name!r}")
+    return json.loads((TOPOLOGIES / f"{name}.tfvars.json").read_text())
+
+
+def guard_legacy_state():
+    live = [path for path in LEGACY_STATES if path.exists()]
+    if live:
+        raise ValueError("migrate the legacy OpenTofu state before using local state: "
+                         + ", ".join(map(str, live)))
 
 
 def ssh_target(target, *args, timeout=30, **kwargs):
@@ -158,19 +178,48 @@ def normalize_inventory(data):
     return nodes, relay_chain
 
 
-def inventory(path=None):
+def inventory(path=None, topology=None):
     if path:
         data = json.loads(path.read_text())
     else:
-        data = json.loads(tofu("output", "-json", "inventory", stdout=subprocess.PIPE,
+        if not topology:
+            raise ValueError("select a topology when reading local OpenTofu state")
+        data = json.loads(tofu("output", "-json", "inventory", topology=topology,
+                               stdout=subprocess.PIPE,
                                text=True).stdout)
-    return normalize_inventory(data)
+    if not topology:
+        return normalize_inventory(data)
+
+    config = topology_config(topology)
+    if not isinstance(data, dict):
+        raise ValueError("inventory must be a JSON object")
+    raw_nodes = data.get("nodes", data)
+    if not isinstance(raw_nodes, dict):
+        raise ValueError("inventory nodes must be a JSON object")
+    chain = config["relay_chain"]
+    if "nodes" in data and data.get("relay_chain") != chain:
+        raise ValueError(f"inventory relay_chain does not match topology {topology}")
+
+    nodes, relays = normalize_inventory({"nodes": raw_nodes, "relay_chain": chain})
+    actual = {name: raw for name, raw in raw_nodes.items() if raw["role"] != "client"}
+    expected = config["nodes"]
+    if set(actual) != set(expected) or any(
+        actual[name]["role"] != expected[name]["role"]
+        or actual[name].get("region", expected[name]["region"]) != expected[name]["region"]
+        for name in expected
+    ):
+        raise ValueError(f"inventory nodes or regions do not match topology {topology}")
+    client = normalize_node("client", config["client"], "client")
+    if len(actual) != len(raw_nodes) and nodes["client"] != client:
+        raise ValueError(f"inventory client does not match topology {topology}")
+    nodes["client"] = client
+    return nodes, relays
 
 
-def create():
+def create(topology):
     tofu("init", "-input=false")
-    tofu("apply")
-    nodes, relays = inventory()
+    tofu("apply", f"-var-file={TOPOLOGIES / (topology + '.tfvars.json')}", topology=topology)
+    nodes, relays = inventory(topology=topology)
     for name, node in nodes.items():
         if name != "client":
             print(f"{name}: {node.get('region', '')} {node.get('instance_id', '')} {node['ssh']}",
@@ -284,7 +333,8 @@ def stage_all(nodes, flake, homes, run_id, directory):
         link = base / "links" / run_id / name
         links[name] = link
         ssh(nodes[name], "mkdir", "-p", base / "links" / run_id,
-            base / "runs" / run_id / name)
+            base / "runs" / run_id)
+        ssh(nodes[name], "mkdir", base / "runs" / run_id / name)
     failures = []
     with progress("Staging", ", ".join(nodes)) as update, \
             concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
@@ -540,7 +590,7 @@ def direct_hops(nodes, relays):
 
 
 def direct_forwarding(node, hop, setup=False):
-    script = (CLOUD / "direct-forward.sh").read_text()
+    script = (REMOTE_DIR / "direct-forward.sh").read_text()
     action = "setup" if setup else "check"
     privilege = ("sudo", "-n") if setup else ()
     result = ssh(node, *privilege, "sh", "-c", script, "direct-forward", action,
@@ -548,7 +598,7 @@ def direct_forwarding(node, hop, setup=False):
                  capture_output=True, text=True, check=False)
     if result.returncode:
         detail = result.stderr.strip()
-        hint = "" if setup else " (configure the relay with cloud/run create or direct-forward.sh)"
+        hint = "" if setup else " (configure the relay with remote/run create or direct-forward.sh)"
         raise RuntimeError(f"{hop['relay']}: forwarding {action} failed{hint}"
                            + (f": {detail}" if detail else ""))
     if setup:
@@ -576,17 +626,20 @@ def topology_for(nodes, relays, mode):
     }
 
 
-def measure(nodes, relays, seconds, flake_arg, mode="split"):
+def measure(nodes, relays, seconds, flake_arg, mode="split", topology_name="custom"):
     hops = direct_hops(nodes, relays) if mode == "direct" else []
     flake = pinned_flake(flake_arg)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-    directory = NIXNET / "results" / f"moq-cloud-{run_id}"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = f"{topology_name}-{mode}-{timestamp}"
+    directory = NIXNET / "results" / f"moq-remote-{run_id}"
+    directory.mkdir(parents=True)
     names = ["server", *relays, "client"]
     for name in names:
-        (directory / name).mkdir(parents=True)
+        (directory / name).mkdir()
     print(f"Results: {directory}", flush=True)
     topology = topology_for(nodes, relays, mode)
     topology["flake_ref"] = flake
+    topology["topology"] = topology_name
     if hops:
         topology["forwarding"] = hops
     role_nodes = {name: nodes[name] for name in names if mode == "split" or name not in relays}
@@ -663,32 +716,43 @@ def measure(nodes, relays, seconds, flake_arg, mode="split"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("create", help="provision the OpenTofu nodes and wait for setup")
+    create_parser = commands.add_parser("create", help="provision the OpenTofu nodes and wait for setup")
+    choices = topology_names()
+    create_parser.add_argument("--topology", choices=choices, required=True)
     measure_parser = commands.add_parser("measure", help="run the distributed duplex experiment")
     measure_parser.add_argument("--inventory", type=Path,
                                 help="full JSON inventory or OpenTofu inventory output")
+    measure_parser.add_argument("--topology", choices=choices)
     measure_parser.add_argument("--flake", help="flake ref to pin in the store (default: this checkout)")
     measure_parser.add_argument("--seconds", type=int, default=10,
                                 help="measurement duration in seconds (default: 10)")
     measure_parser.add_argument("--mode", choices=("direct", "split", "e2e"), default="split",
                                 help="kernel-forwarded, MoQ relays, or publisher directly (default: split)")
-    commands.add_parser("destroy", help="tear down the OpenTofu stack")
+    destroy_parser = commands.add_parser("destroy", help="tear down the OpenTofu stack")
+    destroy_parser.add_argument("--topology", choices=choices, required=True)
     args = parser.parse_args()
-    if args.action == "measure" and not 4 <= args.seconds <= 300:
-        parser.error("--seconds must be between 4 and 300")
+    if args.action == "measure":
+        if not (args.topology or args.inventory):
+            measure_parser.error("select --topology or provide --inventory")
+        if not 4 <= args.seconds <= 300:
+            measure_parser.error("--seconds must be between 4 and 300")
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         with (STATE / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.action != "measure" or args.inventory is None:
+                guard_legacy_state()
             if args.action == "create":
-                create()
+                create(args.topology)
             elif args.action == "measure":
-                nodes, relays = inventory(args.inventory)
-                measure(nodes, relays, args.seconds, args.flake, args.mode)
+                nodes, relays = inventory(args.inventory, args.topology)
+                measure(nodes, relays, args.seconds, args.flake, args.mode, args.topology or "custom")
             else:
-                tofu("destroy")
+                tofu("destroy",
+                     f"-var-file={TOPOLOGIES / (args.topology + '.tfvars.json')}",
+                     topology=args.topology)
     except BlockingIOError:
-        parser.exit(1, "another cloud command is running in this checkout\n")
+        parser.exit(1, "another remote command is running in this checkout\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
     except KeyboardInterrupt:

@@ -241,9 +241,13 @@ does not change the duplex input metric's fixed 50 ms reporting threshold.
 The distributed runner uses the same packaged MoQ, FFmpeg and player commands
 as local NixNet. Only the orchestration and routing differ. The publisher is
 the listening origin. The client can connect directly or through relays.
-The default AWS stack has a `c7i.large` relay in Frankfurt (`eu-central-1`)
-and a `c7i.xlarge` publisher in Stockholm (`eu-north-1`); the client runs on
-`testbed-02` in the `stl2` network namespace.
+Both named topologies run the client on `testbed-02` in the `stl2` network
+namespace:
+
+| Topology | Relays, starting from the client | Publisher |
+|---|---|---|
+| `stl2_fra_sto` | Frankfurt (`eu-central-1`) | Stockholm (`eu-north-1`) |
+| `stl2_fra_sto_us` | Frankfurt (`eu-central-1`), Stockholm (`eu-north-1`) | US East (`us-east-1`) |
 
 The `testbed-02-stl2` SSH alias reaches a socket-activated `sshd` through
 `/run/ssh-stl2.sock`. The controller on `testbed-02` connects through `socat`
@@ -252,15 +256,15 @@ normal `testbed-02` SSH connection. Each machine has its own `~/.ssh/stl2`
 key. There is no SSH TCP listener in `stl2`. To check the login from either
 machine, run `ssh testbed-02-stl2 'readlink /proc/self/ns/net'`.
 
-Copy [`terraform.tfvars.example`](cloud/aws/terraform.tfvars.example) to
-`moq_cli/nixnet/cloud/aws/terraform.tfvars` and set your current public IPv4
-controller's IPv4 CIDR (for example `198.51.100.10/32`) and its SSH public key
-path. By default, both VMs allow public UDP 1024–65535 and TCP 22 from that
-CIDR. Change the ingress rules in the same config if needed.
+Add permanent layouts under [`remote/topologies/`](remote/topologies/).
+Each file defines the client, EC2 nodes, and relay order. Copy
+[`terraform.tfvars.example`](remote/tofu/terraform.tfvars.example) to
+`remote/tofu/terraform.tfvars` only for local overrides such as public key and
+ingress rules.
 
 Use existing AWS CLI credentials for an identity with permission to provision
 and delete EC2 instances and their VPC networking, security groups, tags and
-imported key pairs in both regions. Check which identity is active:
+imported key pairs in the selected regions. Check which identity is active:
 
 ```sh
 aws sts get-caller-identity
@@ -286,9 +290,8 @@ connection, add its verified key to that file before running the controller.
 From the repository root on the provisioning machine:
 
 ```sh
-tofu -chdir=moq_cli/nixnet/cloud/aws init
-tofu -chdir=moq_cli/nixnet/cloud/aws apply
-tofu -chdir=moq_cli/nixnet/cloud/aws output -json inventory > aws-inventory.json
+./moq_cli/nixnet/remote/run create --topology stl2_fra_sto
+tofu -chdir=moq_cli/nixnet/remote/tofu output -state=.state/stl2_fra_sto.tfstate -json inventory > aws-inventory.json
 scp aws-inventory.json testbed-02:aws-inventory.json
 ```
 
@@ -299,10 +302,17 @@ the default network namespace.
 
 ```sh
 nix develop ./moq_cli/nixnet
-./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --seconds 10
-./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --mode direct --seconds 10
-./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --mode e2e --seconds 10
+./moq_cli/nixnet/remote/run measure --topology stl2_fra_sto --inventory ~/aws-inventory.json --seconds 10
+./moq_cli/nixnet/remote/run measure --topology stl2_fra_sto --inventory ~/aws-inventory.json --mode direct --seconds 10
+./moq_cli/nixnet/remote/run measure --topology stl2_fra_sto --inventory ~/aws-inventory.json --mode e2e --seconds 10
 ```
+
+Omit `--inventory` when measuring from the provisioning checkout. Legacy
+inventory exports work with `--topology`; omit `--topology` for custom
+inventories to label the results `custom`. Each named topology has separate
+[local state](remote/tofu/README.md), which also documents migration from the
+old `cloud/aws` layout. To tear down a topology, use
+`./moq_cli/nixnet/remote/run destroy --topology stl2_fra_sto` (or `stl2_fra_sto_us`).
 
 `--mode split` (the default) runs MoQ at each relay. `--mode direct` uses the
 same chain but runs MoQ only at the two endpoints. The client connects to the
@@ -316,15 +326,15 @@ endpoint and does not contact the configured relays. The publisher's UDP port
 must be reachable from the client. The network route is not controlled by the
 runner and may include other intermediate nodes.
 
-Use `./moq_cli/nixnet/cloud/run create` to set up persistent forwarding after
-the AWS hosts have their public addresses. Direct measurements check that the
+The `create` command sets up persistent forwarding after the AWS hosts have
+their public addresses. Direct measurements check that the
 relay is configured for the current inventory; they do not change the rules
 or require sudo. For a manually managed relay, an administrator can use the
 same setup script, for example:
 
 ```sh
 ssh relay-a 'sudo -n sh -s -- setup next-host 8080 18080' \
-  < moq_cli/nixnet/cloud/direct-forward.sh
+  < moq_cli/nixnet/remote/direct-forward.sh
 ```
 
 In this example, `next-host` is the publisher. If the next host is another
@@ -356,9 +366,12 @@ The controller stages all roles in parallel with `nrr --no-exec` before
 starting any workload. It then uses foreground SSH sessions through `nrr`.
 Closing a session's input tells its role to stop; each remote supervisor
 also has a runtime deadline in case the connection drops. Results and
-retrieved artifacts are written to `moq_cli/nixnet/results/moq-cloud-*/`.
-Remote logs and Nix GC roots are kept under `~/.cache/moq-cloud/`.
-`topology.json` records the mode, ordered relay chain and, for direct runs,
+retrieved artifacts are written to `moq_cli/nixnet/results/`, for example
+`moq-remote-stl2_fra_sto_us-split-20261204T111111Z`. Names use a UTC timestamp
+at second resolution. A run with the same name fails rather than overwriting
+existing artifacts. Remote logs and Nix GC roots are kept under
+`~/.cache/moq-remote/`.
+`topology.json` records the topology name, mode, ordered relay chain and, for direct runs,
 the forwarding destinations. The relay's `moq_cloud_direct` nftables table
 has request and reply counters for checking the live path.
 
@@ -376,7 +389,7 @@ routes and relay placement for a two-relay chain.
 
 Offline checks: `python3 -m unittest -v test_clock_sync test_export test_summary test_connections` and
 `python3 test-synthetic-input.py` from this directory.
-Check the distributed controller with `python3 -m unittest discover -s cloud`.
+Check the distributed controller with `python3 -m unittest discover -s remote`.
 `test-measure-player.py /path/to/measure-player` additionally checks
 FIFO playback, packet offsets, adaptive profiles, and marker decoding after
 H.264 encoding; it requires `ffmpeg` and `ffprobe` on `PATH`.
