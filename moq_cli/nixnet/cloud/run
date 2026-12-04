@@ -308,7 +308,7 @@ def role_args(name, node, work, seconds, relays, nodes, mode="split"):
     if name == "server":
         return [str(work), str(seconds), str(node["port"])]
     if name == "client":
-        peer = nodes[relays[-1]] if relays else nodes["server"]
+        peer = nodes[relays[-1]] if relays and mode != "e2e" else nodes["server"]
         port = peer["direct_port"] if relays and mode == "direct" else peer["port"]
         return [str(work), str(seconds), endpoint_url(peer, port)]
     previous = "server" if relays.index(name) == 0 else relays[relays.index(name) - 1]
@@ -561,7 +561,7 @@ def setup_direct(nodes, relays):
 
 
 def topology_for(nodes, relays, mode):
-    path = ["server", *relays, "client"]
+    path = ["server", *(relays if mode != "e2e" else []), "client"]
     connections = [{"nodes": [a, b], "physical_links": [f"{a}--{b}"]}
                    for a, b in zip(path, path[1:])]
     if mode == "direct":
@@ -597,8 +597,9 @@ def measure(nodes, relays, seconds, flake_arg, mode="split"):
     collection_errors = []
     local_clock_nodes = set()
     try:
-        local_clock_nodes = clock_sources(nodes)
-        wait_cloud_init(nodes)
+        active_nodes = role_nodes if mode == "e2e" else nodes
+        local_clock_nodes = clock_sources(active_nodes)
+        wait_cloud_init(active_nodes)
         if hops:
             with progress("Checking forwarding", ", ".join(relays)):
                 for hop in hops:
@@ -669,8 +670,8 @@ def main():
     measure_parser.add_argument("--flake", help="flake ref to pin in the store (default: this checkout)")
     measure_parser.add_argument("--seconds", type=int, default=10,
                                 help="measurement duration in seconds (default: 10)")
-    measure_parser.add_argument("--mode", choices=("direct", "split"), default="split",
-                                help="kernel-forwarded or MoQ relays (default: split)")
+    measure_parser.add_argument("--mode", choices=("direct", "split", "e2e"), default="split",
+                                help="kernel-forwarded, MoQ relays, or publisher directly (default: split)")
     commands.add_parser("destroy", help="tear down the OpenTofu stack")
     args = parser.parse_args()
     if args.action == "measure" and not 4 <= args.seconds <= 300:

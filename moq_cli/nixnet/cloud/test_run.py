@@ -184,6 +184,16 @@ class CloudRunTest(unittest.TestCase):
         self.assertEqual(role_args("client", nodes["client"], "/run/client", 10, relays, nodes,
                                    "direct"),
                          ["/run/client", "10", "https://198.51.100.3:18081"])
+        for chain in (relays, []):
+            self.assertEqual(role_args("client", nodes["client"], "/run/client", 10, chain, nodes,
+                                       "e2e"),
+                             ["/run/client", "10", "https://198.51.100.1:8080"])
+            topology = run.topology_for(nodes, chain, "e2e")
+            self.assertEqual(topology["mode"], "e2e")
+            self.assertEqual(topology["relay_chain"], chain)
+            self.assertEqual(topology["connections"], [{
+                "nodes": ["server", "client"], "physical_links": ["server--client"],
+            }])
         self.assertEqual(
             [(hop["relay"], hop["port"], hop["upstream_endpoint"], hop["upstream_port"])
              for hop in run.direct_hops(nodes, relays)],
@@ -211,6 +221,44 @@ class CloudRunTest(unittest.TestCase):
 
         self.assertEqual([call.args[0] for call in start_role.call_args_list], ["server", "client"])
         self.assertEqual(start_role.call_args.args[3][-1], "https://relay-a:18080")
+
+    def test_e2e_starts_only_endpoints_and_targets_server(self):
+        nodes = {
+            "server": {"role": "publisher", "endpoint": "server", "port": 8080},
+            "relay-a": {"role": "relay", "endpoint": "relay-a", "port": 8080},
+            "client": {"role": "client"},
+        }
+        with (patch.object(run, "start_role") as start_role,
+              patch.object(run, "wait_for"), patch.object(run, "ssh"),
+              contextlib.redirect_stdout(io.StringIO())):
+            run.start_and_ready(nodes, "flake", 10, ["relay-a"], Path("/logs"),
+                                {"server": Path("/server"), "client": Path("/client")},
+                                [], "e2e")
+        self.assertEqual([call.args[0] for call in start_role.call_args_list], ["server", "client"])
+        self.assertEqual(start_role.call_args.args[3][-1], "https://server:8080")
+
+    def test_e2e_does_not_contact_relays(self):
+        nodes = {"server": {"ssh": "server"}, "relay": {"ssh": "relay", "instance_id": "i-relay",
+                 "clock_ssh": "relay"}, "client": {"ssh": "client"}}
+        endpoints = {name: nodes[name] for name in ("server", "client")}
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(run, "NIXNET", Path(tmp)),
+              patch.object(run, "pinned_flake", return_value="flake"),
+              patch.object(run, "clock_sources", return_value=set()) as clocks,
+              patch.object(run, "wait_cloud_init") as cloud_init,
+              patch.object(run, "direct_forwarding") as forwarding,
+              patch.object(run, "remote_home", return_value=Path("/home/user")) as home,
+              patch.object(run, "stage_all", side_effect=RuntimeError("staging failed")) as stage,
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, "staging failed"):
+                run.measure(nodes, ["relay"], 10, None, "e2e")
+            topology_path, = Path(tmp).glob("results/*/topology.json")
+            self.assertNotIn("forwarding", json.loads(topology_path.read_text()))
+        clocks.assert_called_once_with(endpoints)
+        cloud_init.assert_called_once_with(endpoints)
+        forwarding.assert_not_called()
+        self.assertEqual([call.args[0] for call in home.call_args_list], list(endpoints.values()))
+        self.assertEqual(stage.call_args.args[0], endpoints)
 
     def test_direct_rejects_reusing_the_moq_port(self):
         with self.assertRaisesRegex(ValueError, "direct_port must differ from the MoQ port"):

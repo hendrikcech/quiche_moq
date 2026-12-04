@@ -301,6 +301,7 @@ the default network namespace.
 nix develop ./moq_cli/nixnet
 ./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --seconds 10
 ./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --mode direct --seconds 10
+./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --mode e2e --seconds 10
 ```
 
 `--mode split` (the default) runs MoQ at each relay. `--mode direct` uses the
@@ -309,6 +310,11 @@ nearest relay's direct UDP port, and each relay forwards to the next relay or
 publisher using Linux DNAT and masquerading. Direct mode uses UDP `18080`
 by default (`18081` if the relay's MoQ port is `18080`); set `direct_port` on
 a relay to override it.
+
+`--mode e2e` connects the client directly to the publisher's configured
+endpoint and does not contact the configured relays. The publisher's UDP port
+must be reachable from the client. The network route is not controlled by the
+runner and may include other intermediate nodes.
 
 Use `./moq_cli/nixnet/cloud/run create` to set up persistent forwarding after
 the AWS hosts have their public addresses. Direct measurements check that the
@@ -327,7 +333,7 @@ relay, use its direct UDP port instead of `8080`. Relays need systemd,
 Reapply setup if the upstream address or port changes.
 
 For custom hosts, provide a full inventory. `relay_chain` lists the relays
-from the publisher towards the client and is the same in both modes. Use `[]`
+from the publisher towards the client and is shared by all modes. Use `[]`
 and omit relay entries for a run with no intermediate nodes. The optional
 client entry defaults to `testbed-02-stl2`.
 `ssh` is the management target and `endpoint` is the IPv4 address or
