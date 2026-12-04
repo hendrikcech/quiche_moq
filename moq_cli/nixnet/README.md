@@ -300,11 +300,36 @@ the default network namespace.
 ```sh
 nix develop ./moq_cli/nixnet
 ./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --seconds 10
+./moq_cli/nixnet/cloud/run measure --inventory ~/aws-inventory.json --mode direct --seconds 10
 ```
 
+`--mode split` (the default) runs MoQ at each relay. `--mode direct` uses the
+same chain but runs MoQ only at the two endpoints. The client connects to the
+nearest relay's direct UDP port, and each relay forwards to the next relay or
+publisher using Linux DNAT and masquerading. Direct mode uses UDP `18080`
+by default (`18081` if the relay's MoQ port is `18080`); set `direct_port` on
+a relay to override it.
+
+Use `./moq_cli/nixnet/cloud/run create` to set up persistent forwarding after
+the AWS hosts have their public addresses. Direct measurements check that the
+relay is configured for the current inventory; they do not change the rules
+or require sudo. For a manually managed relay, an administrator can use the
+same setup script, for example:
+
+```sh
+ssh relay-a 'sudo -n sh -s -- setup next-host 8080 18080' \
+  < moq_cli/nixnet/cloud/direct-forward.sh
+```
+
+In this example, `next-host` is the publisher. If the next host is another
+relay, use its direct UDP port instead of `8080`. Relays need systemd,
+`nftables`, `iproute2`, and a firewall that allows the forwarded traffic.
+Reapply setup if the upstream address or port changes.
+
 For custom hosts, provide a full inventory. `relay_chain` lists the relays
-from the publisher towards the client; use `[]` for a direct run and omit
-relay entries. The optional client entry defaults to `testbed-02-stl2`.
+from the publisher towards the client and is the same in both modes. Use `[]`
+and omit relay entries for a run with no intermediate nodes. The optional
+client entry defaults to `testbed-02-stl2`.
 `ssh` is the management target and `endpoint` is the IPv4 address or
 hostname MoQ peers connect to. Use `clock_ssh` if chrony is reachable
 through a different SSH endpoint on the same host. The runner samples `testbed-02-stl2`
@@ -327,6 +352,9 @@ Closing a session's input tells its role to stop; each remote supervisor
 also has a runtime deadline in case the connection drops. Results and
 retrieved artifacts are written to `moq_cli/nixnet/results/moq-cloud-*/`.
 Remote logs and Nix GC roots are kept under `~/.cache/moq-cloud/`.
+`topology.json` records the mode, ordered relay chain and, for direct runs,
+the forwarding destinations. The relay's `moq_cloud_direct` nftables table
+has request and reply counters for checking the live path.
 
 The AWS VMs synchronize with the Amazon Time Sync Service at
 `169.254.169.123`. The runner saves `chronyc` diagnostics and each node's

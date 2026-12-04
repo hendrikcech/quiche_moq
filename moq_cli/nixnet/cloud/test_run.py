@@ -167,7 +167,7 @@ class CloudRunTest(unittest.TestCase):
                 "relay-a": {"role": "relay", "ssh": "relay-a", "endpoint": "198.51.100.2",
                             "port": 443},
                 "relay-b": {"role": "relay", "ssh": "relay-b", "endpoint": "198.51.100.3",
-                            "port": 8443},
+                            "port": 8443, "direct_port": 18081},
                 "client": {"role": "client", "ssh": "client"},
             },
             "relay_chain": ["relay-a", "relay-b"],
@@ -181,6 +181,45 @@ class CloudRunTest(unittest.TestCase):
                          ["/run/relay-b", "10", "8443", "https://198.51.100.2:443"])
         self.assertEqual(role_args("client", nodes["client"], "/run/client", 10, relays, nodes),
                          ["/run/client", "10", "https://198.51.100.3:8443"])
+        self.assertEqual(role_args("client", nodes["client"], "/run/client", 10, relays, nodes,
+                                   "direct"),
+                         ["/run/client", "10", "https://198.51.100.3:18081"])
+        self.assertEqual(
+            [(hop["relay"], hop["port"], hop["upstream_endpoint"], hop["upstream_port"])
+             for hop in run.direct_hops(nodes, relays)],
+            [("relay-a", 18080, "198.51.100.1", 8080),
+             ("relay-b", 18081, "198.51.100.2", 18080)])
+        self.assertEqual(run.topology_for(nodes, relays, "direct")["connections"], [{
+            "nodes": ["server", "client"],
+            "physical_links": ["server--relay-a", "relay-a--relay-b", "relay-b--client"],
+        }])
+        self.assertEqual(len(run.topology_for(nodes, relays, "split")["connections"]), 3)
+
+    def test_direct_starts_only_endpoints_even_with_relays(self):
+        nodes = {
+            "server": {"role": "publisher", "endpoint": "server", "port": 8080},
+            "relay-a": {"role": "relay", "endpoint": "relay-a", "port": 8080,
+                        "direct_port": 18080},
+            "client": {"role": "client"},
+        }
+        with (patch.object(run, "start_role") as start_role,
+              patch.object(run, "wait_for"), patch.object(run, "ssh"),
+              contextlib.redirect_stdout(io.StringIO())):
+            run.start_and_ready(nodes, "flake", 10, ["relay-a"], Path("/logs"),
+                                {"server": Path("/server"), "client": Path("/client")},
+                                [], "direct")
+
+        self.assertEqual([call.args[0] for call in start_role.call_args_list], ["server", "client"])
+        self.assertEqual(start_role.call_args.args[3][-1], "https://relay-a:18080")
+
+    def test_direct_rejects_reusing_the_moq_port(self):
+        with self.assertRaisesRegex(ValueError, "direct_port must differ from the MoQ port"):
+            run.direct_hops({"relay": {"port": 18080, "direct_port": 18080}}, ["relay"])
+
+    def test_default_direct_port_avoids_the_moq_port(self):
+        node = run.normalize_node("relay", {"ssh": "relay", "endpoint": "relay", "port": 18080},
+                                  "relay")
+        self.assertEqual(node["direct_port"], 18081)
 
     def test_multiple_raw_relays_require_explicit_order(self):
         nodes = {

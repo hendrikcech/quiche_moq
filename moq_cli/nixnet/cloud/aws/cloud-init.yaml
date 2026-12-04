@@ -5,6 +5,7 @@ bootcmd:
 package_update: true
 packages:
   - chrony
+  - nftables
 
 write_files:
   - path: /etc/apparmor.d/moq-nrr-nix

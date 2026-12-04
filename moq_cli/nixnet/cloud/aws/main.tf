@@ -151,6 +151,7 @@ resource "aws_instance" "nodes" {
   subnet_id                   = aws_subnet.public[each.value.region].id
   vpc_security_group_ids      = [aws_security_group.nodes[each.value.region].id]
   associate_public_ip_address = true
+  source_dest_check           = each.value.role != "relay"
   ipv6_address_count          = 1
   user_data                   = file("${path.module}/cloud-init.yaml")
   user_data_replace_on_change = true

@@ -17,7 +17,11 @@ Change `ingress_rules` to add or replace the shared configurable ingress rules.
 No instance profile is attached; runtime access is SSH, not SSM Run Command.
 
 For the full workflow use [`cloud/run`](../run) from `nix develop
-./moq_cli/nixnet`. The direct OpenTofu commands, from the repository root, are:
+./moq_cli/nixnet`. `cloud/run create` runs OpenTofu, waits for cloud-init, and
+configures the relay's persistent direct-mode UDP forwarding over SSH. It
+needs passwordless `sudo` on the relay. The OpenTofu stack disables the
+relay's EC2 source/destination check; raw OpenTofu commands alone do not
+install its forwarding rules. Those commands, from the repository root, are:
 
 ```sh
 tofu -chdir=moq_cli/nixnet/cloud/aws init
