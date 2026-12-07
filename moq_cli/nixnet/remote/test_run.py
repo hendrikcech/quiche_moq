@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 loader = importlib.machinery.SourceFileLoader("remote_run", str(Path(__file__).with_name("run")))
@@ -90,7 +90,71 @@ class RemoteRunTest(unittest.TestCase):
               patch.object(run, "measure") as measure):
             run.main()
         inventory.assert_called_once_with("stl2_fra_sto", Path("inventory.json"))
-        measure.assert_called_once_with({}, [], 10, None, "split", "stl2_fra_sto")
+        measure.assert_called_once_with({}, [], 10, None, "split", "stl2_fra_sto", "duplex")
+
+    def test_call_direct_targets_sfu_and_starts_only_call_roles(self):
+        nodes = {
+            "server": {"endpoint": "peer-b", "role": "call-peer"},
+            "client": {"role": "call-peer"},
+            "sfu": {"endpoint": "sfu", "port": 8080, "direct_port": 18080, "role": "call-relay"},
+            "near-sfu": {"endpoint": "near-sfu", "port": 18082, "direct_port": 18080, "role": "call-relay"},
+            "near-a": {"endpoint": "near-a", "port": 8080, "direct_port": 18082, "role": "call-relay"},
+        }
+        chain = ["sfu", "near-sfu", "near-a"]
+        hops = run.direct_hops(nodes, chain[1:], origin="sfu", workload="call")
+        self.assertEqual([(h["relay"], h["port"], h["upstream"], h["upstream_port"]) for h in hops],
+                         [("near-sfu", 18083, "sfu", 8080), ("near-a", 18083, "near-sfu", 18083)])
+        direct = run.topology_for(nodes, chain, "direct", "call")
+        self.assertEqual(direct["sfu"], "sfu")
+        self.assertEqual(direct["relay_chain"], ["near-a", "near-sfu"])
+        self.assertEqual(direct["connections"], [
+            {"nodes": ["server", "sfu"], "physical_links": ["server--sfu"]},
+            {"nodes": ["sfu", "client"], "physical_links": ["sfu--near-sfu", "near-sfu--near-a", "near-a--client"]},
+        ])
+        self.assertEqual(len(run.topology_for(nodes, chain, "split", "call")["connections"]), 4)
+        self.assertEqual(len(run.topology_for(nodes, ["sfu"], "direct", "call")["connections"]), 2)
+        with self.assertRaisesRegex(ValueError, "needs an SFU"):
+            run.topology_for(nodes, [], "split", "call")
+
+        works = {name: Path("/logs") / name for name in nodes}
+        for route, active, a_url in ((hops, ("sfu", "server", "client"), "https://near-a:18083"),
+                                     ([], (*chain, "server", "client"), "https://near-a:8080"),
+                                     ([], ("sfu", "server", "client"), "https://sfu:8080")):
+            relays = chain[1:] if a_url != "https://sfu:8080" else []
+            with (patch.object(run, "start_role") as start_role,
+                  patch.object(run, "wait_for"), contextlib.redirect_stdout(io.StringIO())):
+                run.start_call({name: nodes[name] for name in active}, nodes, "flake", 10, "sfu",
+                               relays, route, Path("/logs"), works, [])
+            argv = {c.args[0]: c.args[3][2:] for c in start_role.call_args_list}
+            self.assertEqual(list(argv), list(active))
+            self.assertEqual(argv["client"], [a_url, "a", "-"])
+            self.assertEqual(argv["server"], ["https://sfu:8080", "b", "-"])
+            self.assertEqual(argv["sfu"], ["8080", "-", "-"])
+            if "near-sfu" in argv:
+                self.assertEqual(argv["near-sfu"], ["18082", "https://sfu:8080", "-"])
+
+    def test_call_waits_for_both_players_before_draining(self):
+        roles = [dict(name=name, node=name, process=Mock()) for name in ("sfu", "server", "client")]
+        for item in roles:
+            item["process"].poll.return_value = None
+            item["process"].wait.return_value = 0
+        sfu, server, client = (item["process"] for item in roles)
+        works = {item["name"]: Path(item["name"]) for item in roles}
+        checks = iter((0, 1, 0))
+
+        def marker(*args, **kwargs):
+            server.stdin.close.assert_not_called()
+            client.stdin.close.assert_not_called()
+            return SimpleNamespace(returncode=next(checks))
+
+        with patch.object(run, "ssh", side_effect=marker), patch.object(run.time, "sleep"):
+            run.wait_call(roles, works, run.time.monotonic() + 10, lambda _: None)
+        server.stdin.close.assert_called_once()
+        client.stdin.close.assert_called_once()
+        sfu.stdin.close.assert_not_called()
+        server.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "server nrr exited.*call playback"):
+            run.wait_call(roles, works, run.time.monotonic() + 10, lambda _: None)
 
     def test_controller_ssh_adds_new_host_keys_in_batch_mode(self):
         with patch.object(run, "command") as command:

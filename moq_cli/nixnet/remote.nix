@@ -59,7 +59,7 @@ let
     wait_listener() {
       local port=$1 i
       for ((i = 0; i < 600; i++)); do
-        if grep -Fq "listening on 0.0.0.0:$port" "$RUN_DIR/moq.log"; then
+        if grep -Fqs "listening on 0.0.0.0:$port" "$RUN_DIR/moq.log"; then
           return 0
         fi
         if ! kill -0 "$moq_pid" 2>/dev/null; then
@@ -179,6 +179,105 @@ let
         stop_moq
         ;;
 
+      call-relay)
+        port=$1
+        stop_file=$3
+        connect=()
+        if [[ "$2" != - ]]; then connect=(--connect "$2"); fi
+        start_moq --listen "$port" "''${connect[@]}" ${lib.escapeShellArgs workloads.callRelayArgs}
+        wait_listener "$port"
+        if [[ "$stop_file" == - ]]; then
+          wait_for_eof_or_exit "$moq_pid:MoQ"
+        else
+          until [[ -f "$stop_file" ]]; do
+            if ! kill -0 "$moq_pid" 2>/dev/null; then
+              wait "$moq_pid" || true
+              echo "call relay exited before teardown; see $RUN_DIR" >&2
+              exit 1
+            fi
+            sleep 0.05
+          done
+        fi
+        stop_moq
+        ;;
+
+      call-peer)
+        peer=$1
+        side=$2
+        stop_file=$3
+        cd -- "$scratch"
+        mkfifo publish.mp4 play.mp4 video-enc video-mux encoder-control
+        if [[ "$side" == a ]]; then
+          other=b
+          media_args=(${lib.escapeShellArgs (workloads.callPeerArgs "a" "b")})
+        else
+          other=a
+          media_args=(${lib.escapeShellArgs (workloads.callPeerArgs "b" "a")})
+        fi
+        python3 ${./workloads/collect.py} --track "peer-$side--video" "$RUN_DIR/source.jsonl" \
+          video-enc video-mux </dev/null >"$RUN_DIR/collector.log" 2>&1 &
+        collector_pid=$!
+        start_moq --connect "$peer" "''${media_args[@]}"
+        # Give FFmpeg its own control input so 'q' drains it without taking the controller's stdin.
+        exec 3<>encoder-control
+        ffmpeg ${lib.escapeShellArgs workloads.ffmpegCommonArgs} -stdin \
+          ${lib.escapeShellArgs workloads.callEncoderArgs} ${
+            lib.escapeShellArgs (
+              workloads.ffmpegStatsArgs {
+                encoder = "video-enc";
+                mux = "video-mux";
+              }
+            )
+          } ${lib.escapeShellArgs (workloads.ffmpegMuxArgs "publish.mp4")} \
+          <&3 3>&- >"$RUN_DIR/ffmpeg.log" 2>&1 &
+        encoder_pid=$!
+        timeout --foreground --signal=TERM --kill-after=5s "$((DURATION + 45))s" \
+          measure-player --profile live --track "peer-$other--video" play.mp4 "$RUN_DIR/player.jsonl" "$DURATION" \
+          </dev/null 3>&- >"$RUN_DIR/player.log" 2>&1 &
+        player_pid=$!
+        while :; do
+          for worker in "$moq_pid:MoQ" "$encoder_pid:encoder" "$collector_pid:collector"; do
+            pid=''${worker%%:*}
+            if ! kill -0 "$pid" 2>/dev/null; then
+              wait "$pid" || true
+              echo "''${worker#*:} exited before both call players finished; see $RUN_DIR" >&2
+              exit 1
+            fi
+          done
+          if [[ -n "$player_pid" ]] && ! kill -0 "$player_pid" 2>/dev/null; then
+            wait "$player_pid"
+            player_pid=
+            touch "$RUN_DIR/.player-done"
+          fi
+          if [[ "$stop_file" == - ]]; then
+            if ! stdin_is_open; then break; fi
+          elif [[ -f "$stop_file" ]]; then
+            break
+          fi
+          sleep 0.05
+        done
+        if [[ -n "$player_pid" ]]; then
+          echo "controller stopped the call before playback finished" >&2
+          exit 1
+        fi
+        printf 'q\n' >&3
+        exec 3>&-
+        drain_deadline=$((SECONDS + 12))
+        while kill -0 "$encoder_pid" 2>/dev/null || kill -0 "$collector_pid" 2>/dev/null; do
+          if (( SECONDS >= drain_deadline )); then
+            echo "call encoder or collector did not drain; see $RUN_DIR" >&2
+            exit 1
+          fi
+          sleep 0.05
+        done
+        wait "$encoder_pid"
+        encoder_pid=
+        wait "$collector_pid"
+        collector_pid=
+        stop_moq
+        touch "$RUN_DIR/.call-done"
+        ;;
+
       client)
         peer=$1
         cd -- "$scratch"
@@ -270,6 +369,10 @@ let
             "PORT"
           else if role == "relay" then
             "PORT UPSTREAM_HTTPS_URL"
+          else if role == "call-relay" then
+            "PORT UPSTREAM_HTTPS_URL_OR_DASH STOP_FILE_OR_DASH"
+          else if role == "call-peer" then
+            "PEER_HTTPS_URL a|b STOP_FILE_OR_DASH"
           else
             "PEER_HTTPS_URL"
         }" >&2
@@ -286,7 +389,7 @@ let
         exit 2
       fi
       DURATION=$((10#$DURATION))
-      ${lib.optionalString (role != "client") ''
+      ${lib.optionalString (role != "client" && role != "call-peer") ''
         PORT=$3
         if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
           echo "PORT must be an integer from 1 through 65535" >&2
@@ -300,9 +403,21 @@ let
           exit 2
         fi
       ''}
-      ${lib.optionalString (role == "client") ''
+      ${lib.optionalString (role == "call-relay") ''
+        if [[ ( "$4" != - && "$4" != https://* ) || ( "$5" != - && "$5" != /* ) ]]; then
+          echo "Expected an https:// URL or - and an absolute stop file path or -" >&2
+          exit 2
+        fi
+      ''}
+      ${lib.optionalString (role == "client" || role == "call-peer") ''
         if [[ "$3" != https://* ]]; then
           echo "PEER_HTTPS_URL must use https://" >&2
+          exit 2
+        fi
+      ''}
+      ${lib.optionalString (role == "call-peer") ''
+        if [[ ( "$4" != a && "$4" != b ) || ( "$5" != - && "$5" != /* ) ]]; then
+          echo "Expected a or b and an absolute stop file path or -" >&2
           exit 2
         fi
       ''}
@@ -316,6 +431,12 @@ in
     pkgs.python3
   ];
   remote-relay = mkRole "remote-relay" "relay" 4 [ ];
+  remote-call-relay = mkRole "remote-call-relay" "call-relay" 5 [ ];
+  remote-call-peer = mkRole "remote-call-peer" "call-peer" 5 [
+    pkgs.ffmpeg-headless
+    pkgs.python3
+    player
+  ];
   remote-client = mkRole "remote-client" "client" 3 [
     pkgs.python3
     player

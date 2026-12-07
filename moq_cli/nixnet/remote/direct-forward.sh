@@ -4,7 +4,12 @@ action=$1
 host=$2
 upstream_port=$3
 listen_port=$4
-rules=/etc/nftables.d/moq-cloud-direct.nft
+case "${5:-duplex}" in
+    duplex) unit=moq-cloud-direct; table=moq_cloud_direct ;;
+    call) unit=moq-cloud-call-direct; table=moq_cloud_call_direct ;;
+    *) echo "Expected duplex or call" >&2; exit 1 ;;
+esac
+rules=/etc/nftables.d/$unit.nft
 case "$action" in
     setup|check) ;;
     *) echo "Expected setup or check" >&2; exit 1 ;;
@@ -19,9 +24,9 @@ fi
 render_rules() {
     # Replace our table atomically whether or not it already exists.
     cat <<EOF
-add table ip moq_cloud_direct
-delete table ip moq_cloud_direct
-table ip moq_cloud_direct {
+add table ip $table
+delete table ip $table
+table ip $table {
     counter requests {}
     counter replies {}
     chain prerouting {
@@ -43,7 +48,7 @@ EOF
 
 if [ "$action" = check ]; then
     render_rules | cmp -s "$rules" - &&
-        systemctl is-active --quiet moq-cloud-direct.service &&
+        systemctl is-active --quiet "$unit.service" &&
         [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
     exit $?
 fi
@@ -61,7 +66,7 @@ nft_path=$(command -v nft)
 
 install -d /etc/nftables.d
 install -m 0644 "$temporary/rules" "$rules"
-cat >/etc/systemd/system/moq-cloud-direct.service <<EOF
+cat >"/etc/systemd/system/$unit.service" <<EOF
 [Unit]
 Description=MoQ cloud direct UDP forwarding
 Wants=network-online.target
@@ -77,8 +82,8 @@ ExecReload=$nft_path -f $rules
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable moq-cloud-direct.service
-systemctl reload-or-restart moq-cloud-direct.service
+systemctl enable "$unit.service"
+systemctl reload-or-restart "$unit.service"
 printf 'net.ipv4.ip_forward = 1\n' >/etc/sysctl.d/90-moq-cloud-direct.conf
 sysctl -q -p /etc/sysctl.d/90-moq-cloud-direct.conf
 printf 'Forwarding UDP %s to %s:%s\n' "$listen_port" "$upstream" "$upstream_port"

@@ -61,6 +61,63 @@ in
     relayMoqArgs
     ;
 
+  callRelayArgs = [
+    "--relay-namespace"
+    "peer-a--*"
+    "--relay-namespace"
+    "peer-b--*"
+    "--sub"
+    "*"
+    "--pub"
+    "*"
+  ]
+  ++ cacheOptions;
+  callPeerArgs = local: remote: [
+    "--cache-depth"
+    (toString cacheDepth)
+    "--pub"
+    "peer-${local}"
+    "--pub"
+    "peer-${local}--video#passive"
+    "--in"
+    "peer-${local}--video#file=publish.mp4"
+    "--sub"
+    "peer-${remote}--video#filter=next-group-start"
+    "--out"
+    "peer-${remote}--video#file=play.mp4&format=fmp4"
+  ];
+  callEncoderArgs = [
+    "-re"
+    "-f"
+    "lavfi"
+    "-i"
+    "testsrc2=size=1280x720:rate=30"
+    "-c:v"
+    "libx264"
+    "-preset"
+    "ultrafast"
+    "-tune"
+    "zerolatency"
+    "-g"
+    "15"
+    "-sc_threshold"
+    "0"
+    "-bf"
+    "0"
+    "-pix_fmt"
+    "yuv420p"
+    "-b:v"
+    "1500k"
+    "-maxrate"
+    "1500k"
+    "-bufsize"
+    "750k"
+    "-threads"
+    "2"
+    "-x264-params"
+    "annexb=0"
+  ];
+
   ffmpegCommonArgs = [
     "-nostdin"
     "-y"

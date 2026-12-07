@@ -8,8 +8,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from export import export
+from summary import summarize
 
 
 def write(path, records):
@@ -18,6 +20,52 @@ def write(path, records):
 
 
 class ExportTest(unittest.TestCase):
+    def test_call_joins_both_receivers_and_clips_to_common_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            topology = dict(workload="call", shared_clock=False,
+                            clock_sync=dict(node_error_us=dict(client=100, server=200)))
+            (root / "topology.json").write_text(json.dumps(topology))
+            apps = {"client": [], "server": []}
+            paths = [("client", "server", "peer-a--video", 200, 400),
+                     ("server", "client", "peer-b--video", 300, 600)]
+            for sender, receiver, track, start, late in paths:
+                packets = []
+                player = [dict(event="measurement", start_us=start, end_us=700,
+                               profile="live", target_us=0)]
+                for i, played in enumerate((start, late)):
+                    for stage in ("enc_post", "mux_pre"):
+                        packets.append(dict(stage=stage, track=track, seq=i, dts=i,
+                                            timebase_num=1, timebase_den=30, payload_bytes=100 + i,
+                                            observed_us=played - 100 - late // 100))
+                    apps[sender].append(dict(event="ingest", track=track, group_id=0,
+                                             object_id=i, accepted=True, source_dts_ticks=i,
+                                             source_timescale=30, payload_bytes=100 + i))
+                    apps[receiver].append(dict(event="output_staged", track=track, group_id=0,
+                                               object_id=i, payload_byte_offset=1000 + i))
+                    player.append(dict(event="playout", track=track, payload_byte_offset=1000 + i,
+                                       outcome="played", played_us=played, decoded_ready_us=played - 1,
+                                       playout_due_us=played, media_pts_us=i * 33_333, duration_us=33_333))
+                write(root / sender / "source.jsonl", packets)
+                write(root / receiver / "player.jsonl", player)
+            for node, app in apps.items():
+                write(root / node / "app.jsonl", app)
+            with patch("export.validate_qlogs"):
+                export(root)
+            with (root / "frames.csv").open() as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual([(r["track"], r["payload_byte_offset"], r["played_us"]) for r in rows], [
+                ("peer-a--video", "1000", "200"), ("peer-a--video", "1001", "400"),
+                ("peer-b--video", "1000", "300"), ("peer-b--video", "1001", "600")])
+            with patch("summary.report", return_value={"missing_connections": []}):
+                result = summarize(root)
+            self.assertEqual(result["common_window"], dict(start_us=300, end_us=700))
+            self.assertEqual(result["endpoint_clock_error_bound_us"], 300)
+            self.assertEqual(result["tracks"]["peer-a--video"]["played_frames"], 1)
+            self.assertEqual(result["tracks"]["peer-a--video"]["encoder_to_play_us"]["median"], 104)
+            self.assertEqual(result["tracks"]["peer-b--video"]["played_frames"], 2)
+            self.assertEqual(result["tracks"]["peer-b--video"]["encoder_to_play_us"]["median"], 106)
+
     def test_fifo_collector(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

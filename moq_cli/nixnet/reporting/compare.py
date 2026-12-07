@@ -40,6 +40,8 @@ def parse_run(root):
         raise ValueError(f"{root}: cannot identify topology and mode from directory name")
     topology, mode = match.groups()
     summary = json.loads((root / "summary.json").read_text())
+    if summary.get("workload") == "call":
+        raise ValueError("use summary.py for the two call directions")
     track = summary["tracks"][TRACK]
     duplex = "duplex" in summary
     frames = pl.read_csv(root / "frames.csv", infer_schema_length=None)

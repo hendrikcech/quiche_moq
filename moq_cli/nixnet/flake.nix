@@ -146,6 +146,7 @@
             {
               clientNeighbor = (segment 0).right;
               serverAddress = (segment (count - 1)).right;
+              inherit segments;
               physicalConnections = map (link: {
                 nodes = [
                   link.to
@@ -332,6 +333,16 @@
             cp ${./reporting/export.py} "$out/export.py"
             cp ${./reporting/summary.py} "$out/summary.py"
           '';
+          reportRun = topology: ''
+            for qlog in */qlog/*.sqlog */qlog/*.qlog; do
+              if [[ -f "$qlog" ]]; then
+                zstd -q --rm -- "$qlog"
+              fi
+            done
+            cp ${topology} topology.json
+            ${pkgs.python3}/bin/python3 ${reportScripts}/export.py .
+            ${pkgs.python3}/bin/python3 ${reportScripts}/summary.py .
+          '';
           measurement =
             name: network: split: duplex:
             let
@@ -378,15 +389,8 @@
                   exit 1
                 }
                 rm server/.moq-done server/.stats-done
-                for qlog in */qlog/*.sqlog */qlog/*.qlog; do
-                  if [[ -f "$qlog" ]]; then
-                    zstd -q --rm -- "$qlog"
-                  fi
-                done
-                cp ${topology} topology.json
-                ${pkgs.python3}/bin/python3 ${reportScripts}/export.py .
-                ${pkgs.python3}/bin/python3 ${reportScripts}/summary.py .
-              '';
+              ''
+              + reportRun topology;
               postSetup = ''
                 if (( $# )); then
                   printf '%s\0' "$@" > client/player-args
@@ -441,6 +445,89 @@
                 )
               );
             };
+          callMeasurement =
+            name: network: split:
+            let
+              finalLink = lib.last network.segments;
+              sfu = finalLink.from;
+              legA = lib.init network.segments;
+              sfuFromA = (lib.last legA).right;
+              optionalRelays = builtins.removeAttrs network.relayPeers [ sfu ];
+              relayStops = map (node: "${node}/.call-stop") (
+                [ sfu ] ++ lib.optionals split (builtins.attrNames optionalRelays)
+              );
+              peer = side: endpoint: {
+                scripts.main = {
+                  await = true;
+                  exec = ''
+                    exec ${lib.getExe remote.remote-call-peer} "$PWD" ${toString duration} \
+                      https://${endpoint} ${side} "$PWD/.call-stop"
+                  '';
+                };
+              };
+              relay = upstream: {
+                scripts.main = {
+                  await = true;
+                  exec = ''
+                    exec ${lib.getExe remote.remote-call-relay} "$PWD" ${toString duration} \
+                      443 ${upstream} "$PWD/.call-stop"
+                  '';
+                };
+              };
+              topology = pkgs.writeText "topology.json" (
+                builtins.toJSON {
+                  workload = "call";
+                  shared_clock = true;
+                  mode = if split then "split" else "direct";
+                  inherit sfu;
+                  relay_chain = map (link: link.to) (lib.init legA);
+                  connections =
+                    if split then
+                      network.physicalConnections
+                    else
+                      [
+                        (builtins.head network.physicalConnections)
+                        {
+                          nodes = [
+                            sfu
+                            "client"
+                          ];
+                          physical_links = lib.concatMap (c: c.physical_links) (builtins.tail network.physicalConnections);
+                        }
+                      ];
+                }
+              );
+            in
+            {
+              inherit name;
+              inherit (network) veths;
+              workDir = "./results/${name}-{run}";
+              workDirEnsureEmpty = true;
+              testbedPackages = lib.mkOptionDefault [ pkgs.zstd ];
+              postSetup = network.warmup;
+              postRun = reportRun topology;
+              scripts.finish-call = {
+                await = true;
+                exec = ''
+                  timeout ${toString (playerTimeout + 5)}s ${pkgs.bash}/bin/bash -c '
+                    until [[ -f client/.player-done && -f server/.player-done ]]; do sleep 0.05; done
+                  ' || { echo "both call players did not finish" >&2; exit 1; }
+                  touch client/.call-stop server/.call-stop
+                  timeout 25s ${pkgs.bash}/bin/bash -c '
+                    until [[ -f client/.call-done && -f server/.call-done ]]; do sleep 0.05; done
+                  ' || { echo "both call encoders did not drain" >&2; exit 1; }
+                  touch ${lib.escapeShellArgs relayStops}
+                '';
+              };
+              nodes = lib.recursiveUpdate network.nodes (
+                {
+                  client = peer "a" (if split then network.clientNeighbor else sfuFromA);
+                  server = peer "b" finalLink.left;
+                  ${sfu} = relay "-";
+                }
+                // lib.optionalAttrs split (lib.mapAttrs (_: upstream: relay "https://${upstream}") optionalRelays)
+              );
+            };
           measurements = lib.concatMapAttrs (
             topology: links:
             let
@@ -453,8 +540,8 @@
               lib.concatMap
                 (
                   mode:
-                  map
-                    (
+                  (
+                    map (
                       duplex:
                       let
                         workload = if duplex then "duplex" else "simplex";
@@ -468,6 +555,15 @@
                       false
                       true
                     ]
+                  )
+                  ++ lib.optional (builtins.length links >= 2) (
+                    let
+                      target = "measure-${topology}-call-${mode}";
+                    in
+                    lib.nameValuePair target (
+                      runExperiment false (callMeasurement "moq-${target}" network (mode == "split"))
+                    )
+                  )
                 )
                 [
                   "direct"
@@ -567,6 +663,34 @@
             assert lib.hasInfix "--listen 443" direct.nodes.server.scripts.main.exec;
             assert !lib.hasInfix "--connect" direct.nodes.server.scripts.main.exec;
             pkgs.runCommand "measurement-chain" { } "touch $out";
+
+          checks.call-chain =
+            let
+              baseline = callMeasurement "test-call-baseline" (mkNetwork [
+                { to = "sfu"; }
+                { to = "server"; }
+              ]) true;
+              network = mkNetwork [
+                { to = "relay1"; }
+                { to = "relay2"; }
+                { to = "sfu"; }
+                { to = "server"; }
+              ];
+              direct = callMeasurement "test-call-direct" network false;
+              split = callMeasurement "test-call-split" network true;
+            in
+            assert lib.hasInfix "https://10.0.1.2 a" baseline.nodes.client.scripts.main.exec;
+            assert lib.hasInfix "https://10.0.2.1 b" baseline.nodes.server.scripts.main.exec;
+            assert direct.veths == split.veths;
+            assert !(direct.nodes.relay1 ? scripts) && !(direct.nodes.relay2 ? scripts);
+            assert lib.hasInfix "https://10.0.3.2 a" direct.nodes.client.scripts.main.exec;
+            assert lib.hasInfix "https://10.0.1.2 a" split.nodes.client.scripts.main.exec;
+            assert lib.hasInfix "https://10.0.2.2" split.nodes.relay1.scripts.main.exec;
+            assert lib.hasInfix "https://10.0.3.2" split.nodes.relay2.scripts.main.exec;
+            assert direct.nodes.sfu == split.nodes.sfu;
+            assert direct.nodes.server == split.nodes.server;
+            assert lib.hasInfix "443 -" split.nodes.sfu.scripts.main.exec;
+            pkgs.runCommand "call-chain" { } "touch $out";
 
           checks.remote-process-group =
             pkgs.runCommand "remote-process-group"

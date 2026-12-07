@@ -230,9 +230,68 @@ superseded before rendering, or its marked frames may never be played;
 neither is an uplink loss. A probe absent at run end is not proof of a
 specific packet loss.
 
+## Video call measurement
+
+Peer A (`client`) and Peer B (`server`) simultaneously publish `peer-a--video`
+and `peer-b--video` and play the opposite track. Both use the same video preset:
+real-time synthetic 720p30, H.264 at a 1.5 Mbit/s target, one keyframe every
+500 ms, no B-frames, and one fragment per frame. The headless player uses
+`live`: it starts on the first decoded frame and skips older decoded frames
+when a newer frame is ready. Holding the last frame during underruns is
+reflected in the reported underrun duration.
+
+```sh
+nix run ./moq_cli/nixnet#measure-leo-call-split
+nix run ./moq_cli/nixnet#measure-wifi-call-direct
+nix run ./moq_cli/nixnet#measure-wifi-call-split
+```
+
+In the local [link list](experiments/topologies.nix), the last intermediate
+node before `server` is the required SFU. Any preceding intermediate nodes
+are optional relays on A's leg and carry media in both directions. `split`
+runs MoQ on them; `direct` leaves them as IP forwarders so A has one MoQ
+session to the SFU over the same physical links. B always connects directly
+to the SFU. LEO has zero optional relays and Wi-Fi has one.
+
+### Cloud call
+
+Use the [same provisioned inventory](#distributed-duplex-measurement) and
+controller as the duplex workload. The first entry in the cloud
+`relay_chain` (ordered from `server` toward `client`) is the SFU; the remaining
+entries are optional relays on A's leg. `stl2_fra_sto_us` uses Stockholm as
+the SFU, Frankfurt as the optional relay, and US East as B. `stl2_fra_sto`
+uses Frankfurt as the SFU with no optional relays.
+
+```sh
+./moq_cli/nixnet/remote/run measure --workload call --topology stl2_fra_sto_us --mode direct --seconds 10
+./moq_cli/nixnet/remote/run measure --workload call --topology stl2_fra_sto_us --mode split --seconds 10
+```
+
+`remote/run create` provisions the call-forwarding rules as well as the
+duplex rules. For an existing `stl2_fra_sto_us` inventory, rerun `create` on
+the provisioning checkout or use the [manual setup procedure](#distributed-duplex-measurement):
+on Frankfurt, forward to Stockholm's MoQ port and pass `call` as the fifth
+argument to `direct-forward.sh` (`setup STOCKHOLM_HOST 8080 18082 call`).
+The call forwarding port starts at UDP `18082`, skipping the node's
+configured MoQ and duplex-direct ports. Each forwarder targets the next
+node's call forwarding port, except the one nearest the SFU, which targets
+the SFU's MoQ listener. The `moq_cloud_call_direct` nftables table has request
+and reply counters. `measure` checks the rules without changing them.
+Supply `--inventory` on controllers without OpenTofu state.
+
+### Call results
+
+Both peers keep publishing until both players finish. The report uses the
+overlap of the two player windows. `summary.json` maps `a_to_b` and `b_to_a`
+to `tracks` entries with encoder-to-playout and encoder-to-decoded-ready
+percentiles, drops, underruns, and join coverage. These are headless
+playout timestamps, not display measurements. Cloud summaries also report
+the combined endpoint clock-error bound. Use `reporting/summary.py` on both
+run directories to compare direct and split.
+
 ## Adding a topology
 
-Add a named link list to [`topologies.nix`](topologies.nix). The first link
+Add a named link list to [`topologies.nix`](experiments/topologies.nix). The first link
 starts at `client`; each link's `to` becomes the next link's starting node.
 End at `server`, the publisher and origin. Use distinct lowercase node names
 and omit `netem` for an unshaped link. NixNet applies link-level `netem` in
@@ -247,7 +306,7 @@ pings across the link until it receives a reply (up to five seconds). This
 clears initial packet-loss bursts before QUIC starts, without disabling loss
 or adding background traffic to the measurement.
 
-Each entry generates four targets:
+Each entry generates four simplex/duplex targets:
 `measure-<name>-simplex-direct`, `measure-<name>-simplex-split`,
 `measure-<name>-duplex-direct`, and `measure-<name>-duplex-split`. There is no
 default measurement topology. To compare direct and split,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision or run a distributed MoQ duplex experiment."""
+"""Provision or run a distributed MoQ duplex or video call experiment."""
 
 import argparse
 import concurrent.futures
@@ -30,6 +30,7 @@ DEFAULT_CLIENT = "testbed-02-stl2"
 CLOCK_PAIR_LIMIT_US = 1000
 REMOTE_DEADLINE_GRACE = 100
 DEFAULT_DIRECT_PORT = 18080
+FIRST_CALL_DIRECT_PORT = 18082
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(NIXNET))
@@ -222,6 +223,8 @@ def create(topology):
                   flush=True)
     wait_cloud_init(nodes)
     setup_direct(nodes, relays)
+    if relays:
+        setup_direct(nodes, relays[1:], origin=relays[0], workload="call")
 
 
 def wait_cloud_init(nodes):
@@ -465,6 +468,59 @@ def wait_roles(started, hard_deadline, seconds, update):
         time.sleep(0.2)
 
 
+def start_call(role_nodes, nodes, flake, seconds, sfu, relays, hops, directory, works, started):
+    a_neighbor = relays[-1] if relays else sfu
+    a_port = hops[-1]["port"] if hops else None
+    peer_args = {
+        "client": (endpoint_url(nodes[a_neighbor], a_port), "a", "-"),
+        "server": (endpoint_url(nodes[sfu]), "b", "-"),
+    }
+    upstream = {name: endpoint_url(nodes[previous])
+                for name, previous in zip(relays, [sfu, *relays])}
+    with progress("Starting", ", ".join(role_nodes)) as update:
+        for name, node in role_nodes.items():
+            update(name)
+            args = [str(works[name]), str(seconds)]
+            if name in peer_args:
+                args.extend(peer_args[name])
+            else:
+                args.extend((str(node["port"]), upstream.get(name, "-"), "-"))
+            started.append(start_role(name, node, f"{flake}#remote-{node['role']}", args, directory))
+            if name not in peer_args:
+                wait_for(f"{name} listening on 0.0.0.0:{node['port']}",
+                         lambda n=node, w=works[name]: listening(n, w, n["port"]), started)
+
+
+def wait_call(started, works, hard_deadline, update):
+    peers = [item for item in started if item["name"] in ("client", "server")]
+    relays = [item for item in started if item["name"] not in ("client", "server")]
+    pending = peers.copy()
+    while pending:
+        ensure_running(started, "call playback")
+        for item in pending[:]:
+            try:
+                result = ssh(item["node"], "test", "-f", works[item["name"]] / ".player-done",
+                             timeout=5, check=False)
+            except subprocess.TimeoutExpired:
+                continue
+            if result.returncode == 0:
+                pending.remove(item)
+        if time.monotonic() >= hard_deadline:
+            raise RuntimeError("call players exceeded their hard deadline")
+        if pending:
+            update("Waiting for " + ", ".join(item["name"] for item in pending))
+            time.sleep(0.2)
+    ensure_running(started, "call playback completion")
+    for item in peers:
+        item["process"].stdin.close()
+    update("Draining both call encoders")
+    for item in peers:
+        result = item["process"].wait(timeout=max(0, hard_deadline - time.monotonic()))
+        if result:
+            raise RuntimeError(f"{item['name']} nrr exited with status {result}")
+    ensure_running(relays, "call teardown")
+
+
 def stop_roles(started, hard_deadline):
     errors = []
     for item in started:
@@ -570,27 +626,32 @@ def collect_remote(node, work, directory):
     return errors
 
 
-def direct_hops(nodes, relays):
-    upstream = "server"
+def direct_hops(nodes, relays, *, origin="server", workload="duplex"):
+    upstream = origin
     hops = []
     for name in relays:
         node = nodes[name]
-        if node["direct_port"] == node["port"]:
+        port = node["direct_port"]
+        if workload == "call":
+            port = FIRST_CALL_DIRECT_PORT
+            while port in (node["port"], node["direct_port"]):
+                port += 1
+        elif port == node["port"]:
             raise ValueError(f"{name}: direct_port must differ from the MoQ port")
         target = nodes[upstream]
-        hops.append({"relay": name, "port": node["direct_port"], "upstream": upstream,
+        hops.append({"relay": name, "port": port, "upstream": upstream,
                      "upstream_endpoint": target["endpoint"],
-                     "upstream_port": target["direct_port"] if upstream != "server" else target["port"]})
+                     "upstream_port": hops[-1]["port"] if hops else target["port"]})
         upstream = name
     return hops
 
 
-def direct_forwarding(node, hop, setup=False):
+def direct_forwarding(node, hop, setup=False, workload="duplex"):
     script = (REMOTE_DIR / "direct-forward.sh").read_text()
     action = "setup" if setup else "check"
     privilege = ("sudo", "-n") if setup else ()
     result = ssh(node, *privilege, "sh", "-c", script, "direct-forward", action,
-                 hop["upstream_endpoint"], hop["upstream_port"], hop["port"],
+                 hop["upstream_endpoint"], hop["upstream_port"], hop["port"], workload,
                  capture_output=True, text=True, check=False)
     if result.returncode:
         detail = result.stderr.strip()
@@ -601,44 +662,61 @@ def direct_forwarding(node, hop, setup=False):
         print(f"{hop['relay']}: {result.stdout.strip()}", flush=True)
 
 
-def setup_direct(nodes, relays):
-    for hop in direct_hops(nodes, relays):
-        direct_forwarding(nodes[hop["relay"]], hop, setup=True)
+def setup_direct(nodes, relays, *, origin="server", workload="duplex"):
+    for hop in direct_hops(nodes, relays, origin=origin, workload=workload):
+        direct_forwarding(nodes[hop["relay"]], hop, setup=True, workload=workload)
 
 
-def topology_for(nodes, relays, mode):
+def topology_for(nodes, relays, mode, workload="duplex"):
     path = ["server", *(relays if mode != "e2e" else []), "client"]
     connections = [{"nodes": [a, b], "physical_links": [f"{a}--{b}"]}
                    for a, b in zip(path, path[1:])]
-    if mode == "direct":
-        connections = [{"nodes": ["server", "client"],
-                        "physical_links": [link["physical_links"][0] for link in connections]}]
-    return {
+    topology = {
         "shared_clock": False,
         "mode": mode,
         "relay_chain": relays,
         "connections": connections,
         "instances": nodes,
     }
+    if workload == "call":
+        if not relays or mode not in ("direct", "split"):
+            raise ValueError("call needs an SFU in relay_chain and mode direct or split")
+        sfu, *optional = relays
+        topology.update(workload="call", sfu=sfu, relay_chain=list(reversed(optional)))
+        if mode == "direct":
+            connections[1:] = [{"nodes": [sfu, "client"],
+                                "physical_links": [link["physical_links"][0] for link in connections[1:]]}]
+    elif mode == "direct":
+        connections[:] = [{"nodes": ["server", "client"],
+                           "physical_links": [link["physical_links"][0] for link in connections]}]
+    return topology
 
 
-def measure(nodes, relays, seconds, flake_arg, mode, topology_name):
-    hops = direct_hops(nodes, relays) if mode == "direct" else []
+def measure(nodes, relays, seconds, flake_arg, mode, topology_name, workload="duplex"):
+    topology = topology_for(nodes, relays, mode, workload)
+    call = workload == "call"
+    forwarders = relays[1:] if call else relays
+    hops = direct_hops(nodes, forwarders, origin=topology["sfu"] if call else "server",
+                       workload=workload) if mode == "direct" else []
     flake = pinned_flake(flake_arg)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{topology_name}-{mode}-{timestamp}"
+    run_id = f"{topology_name}{'-call' if call else ''}-{mode}-{timestamp}"
     directory = NIXNET / "results" / f"moq-remote-{run_id}"
     directory.mkdir(parents=True)
     names = ["server", *relays, "client"]
     for name in names:
         (directory / name).mkdir()
     print(f"Results: {directory}", flush=True)
-    topology = topology_for(nodes, relays, mode)
     topology["flake_ref"] = flake
     topology["topology"] = topology_name
     if hops:
         topology["forwarding"] = hops
-    role_nodes = {name: nodes[name] for name in names if mode == "split" or name not in relays}
+    if call:
+        role_nodes = {name: dict(nodes[name], role="call-relay") for name in
+                      (relays if mode == "split" else relays[:1])}
+        role_nodes.update({name: dict(nodes[name], role="call-peer") for name in ("server", "client")})
+    else:
+        role_nodes = {name: nodes[name] for name in names if mode == "split" or name not in relays}
     started = []
     works = {}
     hard_deadline = time.monotonic() + seconds + REMOTE_DEADLINE_GRACE
@@ -650,21 +728,28 @@ def measure(nodes, relays, seconds, flake_arg, mode, topology_name):
         local_clock_nodes = clock_sources(active_nodes)
         wait_cloud_init(active_nodes)
         if hops:
-            with progress("Checking forwarding", ", ".join(relays)):
+            with progress("Checking forwarding", ", ".join(hop["relay"] for hop in hops)):
                 for hop in hops:
-                    direct_forwarding(nodes[hop["relay"]], hop)
+                    direct_forwarding(nodes[hop["relay"]], hop, workload=workload)
         # Connect to each exact SSH target before nrr, so its SSH can reuse the known host keys.
         homes = {name: remote_home(node) for name, node in role_nodes.items()}
         works = {name: homes[name] / REMOTE / "runs" / run_id / name for name in role_nodes}
         stage_all(role_nodes, flake, homes, run_id, directory)
         before = clock_samples(role_nodes, directory, "before", local_clock_nodes)
         # Every nrr process stays foreground; only this controller owns each open stdin pipe.
-        start_and_ready(nodes, flake, seconds, relays, directory, works, started, mode)
+        if call:
+            start_call(role_nodes, nodes, flake, seconds, topology["sfu"], forwarders,
+                       hops, directory, works, started)
+        else:
+            start_and_ready(nodes, flake, seconds, relays, directory, works, started, mode)
         hard_deadline = max(item["started"] + seconds + REMOTE_DEADLINE_GRACE
                             for item in started)
         with progress("Playing", f"0s / {seconds}s; timeout in "
                       f"{max(0, hard_deadline - time.monotonic()):.0f}s") as update:
-            wait_roles(started, hard_deadline, seconds, update)
+            if call:
+                wait_call(started, works, hard_deadline, update)
+            else:
+                wait_roles(started, hard_deadline, seconds, update)
     except BaseException as exc:
         run_error = exc
     finally:
@@ -702,6 +787,12 @@ def measure(nodes, relays, seconds, flake_arg, mode, topology_name):
     for script in ("export.py", "summary.py"):
         command(sys.executable, "-B", NIXNET / "reporting" / script, directory, stdout=subprocess.DEVNULL)
     summary = json.loads((directory / "summary.json").read_text())
+    if call:
+        for direction, track in summary["directions"].items():
+            stats = summary["tracks"][track]
+            print(f"{direction}: {stats['played_frames']} played frames "
+                  f"({stats['matched_played_frames']} matched).")
+        return
     received = summary["duplex"]["received"]
     if not received:
         raise RuntimeError("no input probe reached the publisher")
@@ -715,7 +806,7 @@ def main():
     create_parser = commands.add_parser("create", help="provision the OpenTofu nodes and wait for setup")
     choices = topology_names()
     create_parser.add_argument("--topology", choices=choices, required=True)
-    measure_parser = commands.add_parser("measure", help="run the distributed duplex experiment")
+    measure_parser = commands.add_parser("measure", help="run a distributed measurement")
     measure_parser.add_argument("--inventory", type=Path,
                                 help="full JSON inventory or OpenTofu inventory output")
     measure_parser.add_argument("--topology", choices=choices, required=True)
@@ -723,13 +814,16 @@ def main():
     measure_parser.add_argument("--seconds", type=int, default=10,
                                 help="measurement duration in seconds (default: 10)")
     measure_parser.add_argument("--mode", choices=("direct", "split", "e2e"), default="split",
-                                help="kernel-forwarded, MoQ relays, or publisher directly (default: split)")
+                                 help="kernel-forwarded, MoQ relays, or publisher directly (default: split)")
+    measure_parser.add_argument("--workload", choices=("duplex", "call"), default="duplex")
     destroy_parser = commands.add_parser("destroy", help="tear down the OpenTofu stack")
     destroy_parser.add_argument("--topology", choices=choices, required=True)
     args = parser.parse_args()
     if args.action == "measure":
         if not 4 <= args.seconds <= 300:
             measure_parser.error("--seconds must be between 4 and 300")
+        if args.workload == "call" and args.mode == "e2e":
+            measure_parser.error("call requires an SFU; use --mode direct or split")
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         with (STATE / "lock").open("a") as lock:
@@ -740,7 +834,8 @@ def main():
                 create(args.topology)
             elif args.action == "measure":
                 nodes, relays = inventory(args.topology, args.inventory)
-                measure(nodes, relays, args.seconds, args.flake, args.mode, args.topology)
+                measure(nodes, relays, args.seconds, args.flake, args.mode, args.topology,
+                        args.workload)
             else:
                 tofu("destroy",
                      f"-var-file={TOPOLOGIES / (args.topology + '.tfvars.json')}",

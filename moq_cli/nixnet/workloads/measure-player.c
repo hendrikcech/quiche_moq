@@ -28,6 +28,7 @@ static const char *const profiles[] = { "fixed", "low-latency", "live" };
 static enum Profile profile;
 static int target_us = DEFAULT_TARGET_US;
 static int read_probe_marker;
+static const char *track_name = "tos--video";
 
 typedef struct {
     int64_t pts, duration, offset, ready;
@@ -97,11 +98,11 @@ static int64_t contiguous(Track *t, int64_t playhead)
 /* Called with the mutex held, including while the reader enqueues. */
 static void buffer_event(Track *t, const char *reason, int64_t playhead)
 {
-    fprintf(output, "{\"event\":\"buffer\",\"track\":\"tos--video\","
+    fprintf(output, "{\"event\":\"buffer\",\"track\":\"%s\","
             "\"observed_us\":%" PRId64 ",\"stage\":\"decoded_playout\","
             "\"reason\":\"%s\",\"ready_count\":%d,\"playhead_us\":%" PRId64
             ",\"contiguous_ready_us\":%" PRId64 ",\"startup_target_us\":%d,"
-            "\"playback_rate_pct\":%d,\"underrun\":%s", wall_us(), reason, t->count,
+            "\"playback_rate_pct\":%d,\"underrun\":%s", track_name, wall_us(), reason, t->count,
             playhead, contiguous(t, playhead), target_us, rate,
             t->underrun ? "true" : "false");
     if (profile == LOW_LATENCY && started)
@@ -266,11 +267,11 @@ static void consume(Track *t, int64_t now, int64_t due, const char *drop)
     Unit u = t->queue[t->head];
     t->head = (t->head + 1) % CAPACITY;
     t->count--;
-    fprintf(output, "{\"event\":\"playout\",\"track\":\"tos--video\","
+    fprintf(output, "{\"event\":\"playout\",\"track\":\"%s\","
             "\"observed_us\":%" PRId64 ",\"payload_byte_offset\":%" PRId64
             ",\"decoded_ready_us\":%" PRId64 ",\"playout_due_us\":%" PRId64
             ",\"media_pts_us\":%" PRId64 ",\"duration_us\":%" PRId64
-            ",\"outcome\":\"%s\"", now + wall_offset, u.offset, u.ready,
+            ",\"outcome\":\"%s\"", track_name, now + wall_offset, u.offset, u.ready,
             due + wall_offset, u.pts, u.duration, drop ? drop : "played");
     if (u.frame_id)
         fprintf(output, ",\"frame_id\":%" PRIu32 ",\"probe_id\":%" PRIu32, u.frame_id, u.probe_id);
@@ -340,11 +341,12 @@ int main(int argc, char **argv)
         { "profile", required_argument, NULL, 'p' },
         { "target-ms", required_argument, NULL, 't' },
         { "probe-marker", no_argument, NULL, 'm' },
+        { "track", required_argument, NULL, 'n' },
         { "help", no_argument, NULL, 'h' },
         { 0 }
     };
     const char *usage = "usage: measure-player [--profile fixed|low-latency|live]"
-                        " [--target-ms 1..1999] [--probe-marker]"
+                        " [--target-ms 1..1999] [--probe-marker] [--track NAME]"
                         " VIDEO_FIFO PLAYER_JSONL [DURATION_SECONDS]\n";
     int opt, custom_target = 0;
     while ((opt = getopt_long(argc, argv, "+", options, NULL)) != -1) {
@@ -371,6 +373,13 @@ int main(int argc, char **argv)
             }
         } else if (opt == 'm') {
             read_probe_marker = 1;
+        } else if (opt == 'n') {
+            if (!*optarg ||
+                optarg[strspn(optarg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")]) {
+                fprintf(stderr, "--track requires a nonempty name containing only letters, digits, _ or -\n");
+                return 2;
+            }
+            track_name = optarg;
         } else {
             fputs(usage, stderr);
             return 2;

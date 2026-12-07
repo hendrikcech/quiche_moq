@@ -34,27 +34,27 @@ def observed_time(row):
     return float("inf") if timestamp in (None, "") else timestamp
 
 
-def export(root):
-    source = list(jsonl(root / "server/source.jsonl"))
-    player = list(jsonl(root / "client/player.jsonl"))
-    nodes = sorted(p.parent for p in root.glob("*/app.jsonl"))
-    if not source or not player or not nodes:
-        raise ValueError("missing source, player, or application records")
+def video_paths(topology):
+    if topology.get("workload") == "call":
+        return (("client", "server", "peer-a--video"), ("server", "client", "peer-b--video"))
+    return (("server", "client", "tos--video"),)
+
+
+def export_direction(source, player, sender, receiver, expected_track):
+    if not source or not player:
+        raise ValueError("missing source or player records")
     if not {"enc_post", "mux_pre"} <= {
-        e.get("stage") for e in source if e.get("track") == "tos--video"
+        e.get("stage") for e in source if e.get("track") == expected_track
     }:
-        raise ValueError("missing video encoder or mux packet statistics")
-    if not any(e.get("event") == "playout" and e.get("track") == "tos--video"
+        raise ValueError(f"{expected_track}: missing video encoder or mux packet statistics")
+    if not any(e.get("event") == "playout" and e.get("track") == expected_track
                and e.get("played_us") is not None for e in player):
-        raise ValueError("player did not play video")
-    apps = {node.name: list(jsonl(node / "app.jsonl")) for node in nodes}
-    if not {"server", "client"} <= apps.keys() or not all(apps.values()):
-        raise ValueError("missing or empty application trace")
+        raise ValueError(f"{expected_track}: player did not play video")
 
     staged = defaultdict(list)
     cache = defaultdict(list)
     subscriptions = defaultdict(list)
-    for event in apps.get("client", []):
+    for event in receiver:
         if event.get("event") in ("output_staged", "fifo_written"):
             staged[(event.get("track"), event.get("group_id"), event.get("object_id"))].append(event)
         elif event.get("event") == "cache_ready":
@@ -67,7 +67,7 @@ def export(root):
         if event.get("event") == "playout":
             played[(event.get("track"), event.get("payload_byte_offset"))].append(event)
     ingest = defaultdict(list)
-    for event in apps.get("server", []):
+    for event in sender:
         if event.get("event") == "ingest" and event.get("source_timescale"):
             key = (event.get("track"), Fraction(event["source_dts_ticks"], event["source_timescale"]),
                    event.get("payload_bytes"))
@@ -174,11 +174,32 @@ def export(root):
             row["played_interval_us"] = row["played_us"] - prior["played_us"]
             row["jitter_us"] = row["played_interval_us"] - (row["playout_due_us"] - prior["playout_due_us"])
         previous[track] = row
+    return frames
 
+
+def export(root):
+    manifest = root / "topology.json"
+    topology = json.loads(manifest.read_text()) if manifest.exists() else {}
+    paths = video_paths(topology)
+    apps = {p.parent.name: list(jsonl(p)) for p in sorted(root.glob("*/app.jsonl"))}
+    if not {"server", "client"} <= apps.keys() or not all(apps.values()):
+        raise ValueError("missing or empty application trace")
     buffers = [dict(event, node=node, source="app") for node, events in apps.items()
                for event in events if event.get("event") == "buffer"]
-    buffers.extend(dict(event, node="client", source="player") for event in player
-                   if event.get("event") == "buffer")
+    frames = []
+    missing_joins = []
+    for sender, receiver, track in paths:
+        source = list(jsonl(root / sender / "source.jsonl"))
+        player = list(jsonl(root / receiver / "player.jsonl"))
+        if topology.get("workload") == "call":
+            source = [event for event in source if event.get("track") == track]
+            player = [event for event in player if event.get("track") == track]
+        rows = export_direction(source, player, apps[sender], apps[receiver], track)
+        frames.extend(rows)
+        if not any(row["status"] == "played" and row.get("played_us") is not None for row in rows):
+            missing_joins.append(track)
+        buffers.extend(dict(event, node=receiver, source="player") for event in player
+                       if event.get("event") == "buffer")
     write(root / "frames.csv", ["track", "source_seq", "timebase_num", "timebase_den", "pts", "dts",
           "payload_bytes", "source_keyframe", "keyframe", "encoded_us", "mux_us", "group_id", "object_id", "ingest_us",
           "source_dts_ticks", "source_duration_ticks", "source_timescale", "accepted", "dts_shift_num",
@@ -190,8 +211,9 @@ def export(root):
     write(root / "buffers.csv", ["source", "node", "event", "track", "observed_us", "stage", "reason",
           "ready_count", "pacing_backlog_objects", "pacing_factor", "playhead_us", "contiguous_ready_us",
           "startup_target_us", "playback_rate_pct", "estimated_live_lag_us", "underrun"], buffers)
-    if not any(row["status"] == "played" and row.get("played_us") is not None for row in frames):
-        raise ValueError("incomplete measurement: no source packet joined to a played unit; see frames.csv")
+    if missing_joins:
+        raise ValueError(f"incomplete measurement: no source packet joined to a played unit for "
+                         f"{', '.join(missing_joins)}; see frames.csv")
     validate_qlogs(root, apps)
 
 

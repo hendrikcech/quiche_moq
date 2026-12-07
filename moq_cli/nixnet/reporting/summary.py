@@ -23,6 +23,7 @@ from pathlib import Path
 from statistics import median
 
 from connections import distribution, percentile, report
+from export import video_paths
 
 
 PROBE_DEADLINE_US = 50_000
@@ -226,18 +227,39 @@ def underruns(buffers, horizon):
     return dict(count=count, duration_us=duration, start_us=start, end_us=end)
 
 
-def summarize(root):
-    manifest = root / "topology.json"
-    topology = json.loads(manifest.read_text()) if manifest.exists() else {}
-    with (root / "frames.csv").open(newline="") as source:
-        rows = list(csv.DictReader(source))
-    events = jsonl(root / "client/player.jsonl")
+def player_window(events):
     measurements = [event for event in events if event.get("event") == "measurement"]
     if len(measurements) != 1:
         raise ValueError("expected one player measurement event")
     horizon = (number(measurements[0], "start_us"), number(measurements[0], "end_us"))
     if None in horizon or horizon[1] <= horizon[0]:
         raise ValueError("invalid player measurement horizon")
+    return measurements[0], horizon
+
+
+def summarize(root):
+    manifest = root / "topology.json"
+    topology = json.loads(manifest.read_text()) if manifest.exists() else {}
+    with (root / "frames.csv").open(newline="") as source:
+        rows = list(csv.DictReader(source))
+    call = topology.get("workload") == "call"
+    paths = video_paths(topology)
+    events = []
+    windows = {}
+    for _, receiver, track in paths:
+        playback = jsonl(root / receiver / "player.jsonl")
+        measurement, windows[receiver] = player_window(playback)
+        if call and (measurement.get("profile"), measurement.get("target_us")) != ("live", 0):
+            raise ValueError(f"{receiver}: expected call playback with the live profile")
+        events.extend(event for event in playback if not call or event.get("track") == track)
+    horizon = (max(window[0] for window in windows.values()),
+               min(window[1] for window in windows.values()))
+    if horizon[0] >= horizon[1]:
+        raise ValueError("call player measurement windows do not overlap")
+
+    def in_window(timestamp):
+        return timestamp is not None and horizon[0] <= timestamp < horizon[1]
+
     tracks = {}
     for track in sorted({row["track"] for row in rows} |
                         {event["track"] for event in events if "track" in event}):
@@ -249,10 +271,13 @@ def summarize(root):
         raw_offsets = Counter(event.get("payload_byte_offset") for event in playout)
         frame_offsets = Counter(number(row, "payload_byte_offset") for row in frames)
         by_offset = {event.get("payload_byte_offset"): event for event in playout}
-        played = [event for event in playout
-                  if event.get("outcome") == "played" and event.get("played_us") is not None]
+        measured = [event for event in playout if not call or
+                    in_window(event.get("played_us", event.get("observed_us")))]
+        played = [event for event in measured
+                   if event.get("outcome") == "played" and event.get("played_us") is not None]
         play_latency, ready_latency, jitter, durations = [], [], [], []
         joined = 0
+        joined_played = 0
         for row in frames:
             offset = number(row, "payload_byte_offset")
             if (offset is None or raw_offsets[offset] != 1 or frame_offsets[offset] != 1
@@ -267,10 +292,14 @@ def summarize(root):
                 durations.append(duration)
             encoded = number(row, "encoded_us")
             ready = number(event, "decoded_ready_us")
-            if encoded is not None and ready is not None and ready >= encoded:
+            if (encoded is not None and ready is not None and ready >= encoded
+                    and (not call or in_window(ready))):
                 ready_latency.append(ready - encoded)
             if event.get("outcome") != "played" or event.get("played_us") is None:
                 continue
+            if call and not in_window(event["played_us"]):
+                continue
+            joined_played += 1
             if encoded is not None and event["played_us"] >= encoded:
                 play_latency.append(event["played_us"] - encoded)
             value = number(row, "jitter_us")
@@ -282,8 +311,8 @@ def summarize(root):
         outliers = sum(value > threshold for value in play_latency) if threshold is not None else None
         tracks[track] = dict(
             played_frames=len(played),
-            late_drop=sum(event.get("outcome") == "late_drop" for event in playout),
-            catchup_drop=sum(event.get("outcome") == "catchup_drop" for event in playout),
+            late_drop=sum(event.get("outcome") == "late_drop" for event in measured),
+            catchup_drop=sum(event.get("outcome") == "catchup_drop" for event in measured),
             source_rows=len(frames),
             export_status_counts=dict(sorted(Counter(row["status"] for row in frames).items())),
             join_coverage=dict(
@@ -301,13 +330,32 @@ def summarize(root):
             absolute_playout_jitter_us=distribution([abs(value) for value in jitter]),
             underrun=underruns(buffers, horizon),
             **source_stats(frames))
+        if call:
+            tracks[track]["matched_played_frames"] = joined_played
     result = dict(run=str(root), percentile_method="linear (n-1)*p",
-                  horizon_source="measurement", profile=measurements[0].get("profile"),
-                  target_us=measurements[0].get("target_us"), tracks=tracks,
+                  horizon_source="measurement", profile=measurement.get("profile"),
+                  target_us=measurement.get("target_us"), tracks=tracks,
                   moq_connections=report(root, horizon))
+    if call:
+        for _, _, track in paths:
+            if not tracks.get(track, {}).get("matched_played_frames"):
+                raise ValueError(f"{track}: no matched played frame in the common call window")
+        missing = result["moq_connections"]["missing_connections"]
+        if missing:
+            raise ValueError(f"call qlogs are missing connections: {missing}")
+        result.update(workload="call", horizon_source="player_window_overlap",
+                      player_windows={node: dict(start_us=start, end_us=end)
+                                      for node, (start, end) in windows.items()},
+                      common_window=dict(start_us=horizon[0], end_us=horizon[1]),
+                      directions=dict(a_to_b=paths[0][2], b_to_a=paths[1][2]))
     if topology.get("shared_clock") is False and "clock_sync" in topology:
         result["clock_sync"] = topology["clock_sync"]
-    if (root / "client/probes.jsonl").exists():
+        if call:
+            errors = topology["clock_sync"].get("node_error_us", {})
+            bounds = [errors.get(node) for node in windows]
+            result["endpoint_clock_error_bound_us"] = (
+                sum(bounds) if all(type(bound) is int and bound >= 0 for bound in bounds) else None)
+    if not call and (root / "client/probes.jsonl").exists():
         result["duplex"] = summarize_probes(root, events, topology)
     return result
 
