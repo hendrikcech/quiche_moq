@@ -181,7 +181,7 @@ nix develop ./moq_cli/nixnet --command python3 moq_cli/nixnet/reporting/compare.
 ```
 
 The report groups remote run directory names by topology and mode and detects
-duplex from the summary. It uses `tos--video`, pools valid frame/probe timing
+gaming from the summary. It uses `tos--video`, pools valid frame/probe timing
 samples, and plots counts and repeated bytes once per run and connection.
 Incomplete runs and unavailable connection measurements produce warnings.
 Percentiles use linear interpolation. The input files are not changed.
@@ -191,11 +191,11 @@ The MoQ fMP4 writer preserves source timestamps by default. Its opt-in
 without changing byte emission timing. Leave it off for transport comparisons
 and for the adaptive profiles, which adjust playout without rewriting media.
 
-### Synthetic duplex workload
+### Synthetic gaming workload
 
 ```sh
-nix run ./moq_cli/nixnet#measure-leo-duplex-direct
-nix run ./moq_cli/nixnet#measure-leo-duplex-split
+nix run ./moq_cli/nixnet#measure-leo-gaming-direct
+nix run ./moq_cli/nixnet#measure-leo-gaming-split
 ```
 
 These runs use the same physical links and impairments as the LEO simplex
@@ -255,8 +255,8 @@ to the SFU. LEO has zero optional relays and Wi-Fi has one.
 
 ### Cloud call
 
-Use the [same provisioned inventory](#distributed-duplex-measurement) and
-controller as the duplex workload. The first entry in the cloud
+Use the [same provisioned inventory](#distributed-gaming-measurement) and
+controller as the gaming workload. The first entry in the cloud
 `relay_chain` (ordered from `server` toward `client`) is the SFU; the remaining
 entries are optional relays on A's leg. `stl2_fra_sto_us` uses Stockholm as
 the SFU, Frankfurt as the optional relay, and US East as B. `stl2_fra_sto`
@@ -268,12 +268,12 @@ uses Frankfurt as the SFU with no optional relays.
 ```
 
 `remote/run create` provisions the call-forwarding rules as well as the
-duplex rules. For an existing `stl2_fra_sto_us` inventory, rerun `create` on
-the provisioning checkout or use the [manual setup procedure](#distributed-duplex-measurement):
+gaming rules. For an existing `stl2_fra_sto_us` inventory, rerun `create` on
+the provisioning checkout or use the [manual setup procedure](#distributed-gaming-measurement):
 on Frankfurt, forward to Stockholm's MoQ port and pass `call` as the fifth
 argument to `direct-forward.sh` (`setup STOCKHOLM_HOST 8080 18082 call`).
 The call forwarding port starts at UDP `18082`, skipping the node's
-configured MoQ and duplex-direct ports. Each forwarder targets the next
+configured MoQ and gaming-direct ports. Each forwarder targets the next
 node's call forwarding port, except the one nearest the SFU, which targets
 the SFU's MoQ listener. The `moq_cloud_call_direct` nftables table has request
 and reply counters. `measure` checks the rules without changing them.
@@ -306,15 +306,15 @@ pings across the link until it receives a reply (up to five seconds). This
 clears initial packet-loss bursts before QUIC starts, without disabling loss
 or adding background traffic to the measurement.
 
-Each entry generates four simplex/duplex targets:
+Each entry generates four simplex/gaming targets:
 `measure-<name>-simplex-direct`, `measure-<name>-simplex-split`,
-`measure-<name>-duplex-direct`, and `measure-<name>-duplex-split`. There is no
+`measure-<name>-gaming-direct`, and `measure-<name>-gaming-split`. There is no
 default measurement topology. To compare direct and split,
 use the same player arguments in both runs. For example, pass
 `-- --profile low-latency --target-ms 150` to use a 150 ms player target. This
-does not change the duplex input metric's fixed 50 ms reporting threshold.
+does not change the gaming input metric's fixed 50 ms reporting threshold.
 
-## Distributed duplex measurement
+## Distributed gaming measurement
 
 The distributed runner uses the same packaged MoQ, FFmpeg and player commands
 as local NixNet. Only the orchestration and routing differ. The publisher is

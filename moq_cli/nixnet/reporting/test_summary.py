@@ -56,7 +56,7 @@ class SummaryTest(unittest.TestCase):
             root = Path(directory)
             fixture(root)
             result = summarize(root)
-            self.assertNotIn("duplex", result)
+            self.assertNotIn("gaming", result)
             self.assertFalse((root / "probes.csv").exists())
             tracks = result["tracks"]
         self.assertEqual(set(tracks), {"video"})
@@ -108,7 +108,7 @@ class SummaryTest(unittest.TestCase):
             self.assertEqual(video["source_bitrate"]["full_second_buckets_bits_per_second"], [])
             self.assertEqual(video["source_frame_size_bytes"]["count"], 6)
 
-    def test_duplex_uses_submission_deadline_and_render_matched_playout(self):
+    def test_gaming_uses_submission_deadline_and_render_matched_playout(self):
         def append(path, events):
             with path.open("a") as output:
                 output.writelines(json.dumps(event) + "\n" for event in events)
@@ -156,7 +156,7 @@ class SummaryTest(unittest.TestCase):
                 play(80, 8, -1)])
             result = summarize(root)
             self.assertNotIn("synthetic_duplex", result)
-            duplex = result["duplex"]
+            duplex = result["gaming"]
             with (root / "probes.csv").open() as source:
                 rows = list(csv.DictReader(source))
         counts = dict(generated=10, admitted=8, submitted=7, received=6, received_on_time=2,
@@ -221,7 +221,7 @@ class SummaryTest(unittest.TestCase):
                         played_mono_us=2000, played_us=1_050_000)) + "\n")
 
                 result = summarize(root)
-                duplex = result["duplex"]
+                duplex = result["gaming"]
                 with (root / "probes.csv").open(newline="") as source:
                     probe, = csv.DictReader(source)
                 if server_error is not None:

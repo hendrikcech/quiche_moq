@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision or run a distributed MoQ duplex or video call experiment."""
+"""Provision or run a distributed MoQ gaming or video call experiment."""
 
 import argparse
 import concurrent.futures
@@ -626,7 +626,7 @@ def collect_remote(node, work, directory):
     return errors
 
 
-def direct_hops(nodes, relays, *, origin="server", workload="duplex"):
+def direct_hops(nodes, relays, *, origin="server", workload="gaming"):
     upstream = origin
     hops = []
     for name in relays:
@@ -646,7 +646,7 @@ def direct_hops(nodes, relays, *, origin="server", workload="duplex"):
     return hops
 
 
-def direct_forwarding(node, hop, setup=False, workload="duplex"):
+def direct_forwarding(node, hop, setup=False, workload="gaming"):
     script = (REMOTE_DIR / "direct-forward.sh").read_text()
     action = "setup" if setup else "check"
     privilege = ("sudo", "-n") if setup else ()
@@ -662,12 +662,12 @@ def direct_forwarding(node, hop, setup=False, workload="duplex"):
         print(f"{hop['relay']}: {result.stdout.strip()}", flush=True)
 
 
-def setup_direct(nodes, relays, *, origin="server", workload="duplex"):
+def setup_direct(nodes, relays, *, origin="server", workload="gaming"):
     for hop in direct_hops(nodes, relays, origin=origin, workload=workload):
         direct_forwarding(nodes[hop["relay"]], hop, setup=True, workload=workload)
 
 
-def topology_for(nodes, relays, mode, workload="duplex"):
+def topology_for(nodes, relays, mode, workload="gaming"):
     path = ["server", *(relays if mode != "e2e" else []), "client"]
     connections = [{"nodes": [a, b], "physical_links": [f"{a}--{b}"]}
                    for a, b in zip(path, path[1:])]
@@ -692,7 +692,7 @@ def topology_for(nodes, relays, mode, workload="duplex"):
     return topology
 
 
-def measure(nodes, relays, seconds, flake_arg, mode, topology_name, workload="duplex"):
+def measure(nodes, relays, seconds, flake_arg, mode, topology_name, workload="gaming"):
     topology = topology_for(nodes, relays, mode, workload)
     call = workload == "call"
     forwarders = relays[1:] if call else relays
@@ -793,7 +793,7 @@ def measure(nodes, relays, seconds, flake_arg, mode, topology_name, workload="du
             print(f"{direction}: {stats['played_frames']} played frames "
                   f"({stats['matched_played_frames']} matched).")
         return
-    received = summary["duplex"]["received"]
+    received = summary["gaming"]["received"]
     if not received:
         raise RuntimeError("no input probe reached the publisher")
     print(f"Played {summary['tracks']['tos--video']['played_frames']} frames; "
@@ -815,7 +815,7 @@ def main():
                                 help="measurement duration in seconds (default: 10)")
     measure_parser.add_argument("--mode", choices=("direct", "split", "e2e"), default="split",
                                  help="kernel-forwarded, MoQ relays, or publisher directly (default: split)")
-    measure_parser.add_argument("--workload", choices=("duplex", "call"), default="duplex")
+    measure_parser.add_argument("--workload", choices=("gaming", "call"), default="gaming")
     destroy_parser = commands.add_parser("destroy", help="tear down the OpenTofu stack")
     destroy_parser.add_argument("--topology", choices=choices, required=True)
     args = parser.parse_args()

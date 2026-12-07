@@ -90,7 +90,15 @@ class RemoteRunTest(unittest.TestCase):
               patch.object(run, "measure") as measure):
             run.main()
         inventory.assert_called_once_with("stl2_fra_sto", Path("inventory.json"))
-        measure.assert_called_once_with({}, [], 10, None, "split", "stl2_fra_sto", "duplex")
+        measure.assert_called_once_with({}, [], 10, None, "split", "stl2_fra_sto", "gaming")
+
+    def test_measure_rejects_old_workload_name(self):
+        with (patch.object(sys, "argv", ["run", "measure", "--topology", "stl2_fra_sto",
+                                         "--workload", "duplex"]),
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit) as error):
+            run.main()
+        self.assertEqual(error.exception.code, 2)
 
     def test_call_direct_targets_sfu_and_starts_only_call_roles(self):
         nodes = {

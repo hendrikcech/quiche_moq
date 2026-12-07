@@ -257,9 +257,9 @@
             playVideo = "exec ${play} ${playerFiles}";
             encoder = encode "exec ffmpeg" workloads.simplexEncoderArgs;
           };
-          duplexWorkload = {
-            clientMoqArgs = workloads.clientDuplexArgs ++ [ "game--input#file=/tmp/input" ];
-            serverMoqArgs = workloads.publisherDuplexArgs ++ [ "game--input#file=/tmp/input" ];
+          gamingWorkload = {
+            clientMoqArgs = workloads.clientGamingArgs ++ [ "game--input#file=/tmp/input" ];
+            serverMoqArgs = workloads.publisherGamingArgs ++ [ "game--input#file=/tmp/input" ];
             playVideo = ''
               trap 'kill "''${player_pid:-}" "''${probe_pid:-}" 2>/dev/null || true; touch .player-done' EXIT
               # Keep the publisher's input open while the final probes drain.
@@ -268,7 +268,7 @@
               player_pid=$!
               until [[ -f .probe-ready ]]; do
                 if ! kill -0 "$player_pid" 2>/dev/null; then
-                  echo "player stopped before the duplex measurement was ready" >&2
+                  echo "player stopped before the gaming measurement was ready" >&2
                   exit 1
                 fi
                 sleep 0.02
@@ -278,7 +278,7 @@
               wait "$probe_pid"
               wait "$player_pid"
             '';
-            encoder = encode "ffmpeg" (workloads.duplexEncoderArgs "/tmp/video-raw") + ''
+            encoder = encode "ffmpeg" (workloads.gamingEncoderArgs "/tmp/video-raw") + ''
               touch .encoder-done
             '';
             serverScripts.renderer.exec = ''
@@ -302,7 +302,7 @@
                   timeout ${toString (playerTimeout + 5)}s ${pkgs.bash}/bin/bash -c '
                     until [[ -f client/.player-done ]]; do sleep 0.02; done
                   ' || {
-                    echo "duplex client did not signal the end of playback" >&2
+                    echo "gaming client did not signal the end of playback" >&2
                     exit 1
                   }
                   # Drain the encoder while MoQ is still reading the MP4 FIFO.
@@ -310,7 +310,7 @@
                   timeout 15s ${pkgs.bash}/bin/bash -c '
                     until [[ -f server/.encoder-done ]]; do sleep 0.1; done
                   ' || {
-                    echo "duplex video encoder did not drain successfully" >&2
+                    echo "gaming video encoder did not drain successfully" >&2
                     exit 1
                   }
                   rm client/.player-done server/.render-stop server/.encoder-done
@@ -346,7 +346,7 @@
           measurement =
             name: network: split: duplex:
             let
-              workload = if duplex then duplexWorkload else simplexWorkload;
+              workload = if duplex then gamingWorkload else simplexWorkload;
               clientPeer = if split then network.clientNeighbor else network.serverAddress;
               relay = upstream: metricsEnv + relayCommand "exec moq --backend quiche" upstream duplex;
               topology = pkgs.writeText "topology.json" (
@@ -544,7 +544,7 @@
                     map (
                       duplex:
                       let
-                        workload = if duplex then "duplex" else "simplex";
+                        workload = if duplex then "gaming" else "simplex";
                         target = "measure-${topology}-${workload}-${mode}";
                       in
                       lib.nameValuePair target (

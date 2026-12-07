@@ -4,10 +4,10 @@ action=$1
 host=$2
 upstream_port=$3
 listen_port=$4
-case "${5:-duplex}" in
-    duplex) unit=moq-cloud-direct; table=moq_cloud_direct ;;
+case "${5:-gaming}" in
+    gaming) unit=moq-cloud-direct; table=moq_cloud_direct ;;
     call) unit=moq-cloud-call-direct; table=moq_cloud_call_direct ;;
-    *) echo "Expected duplex or call" >&2; exit 1 ;;
+    *) echo "Expected gaming or call" >&2; exit 1 ;;
 esac
 rules=/etc/nftables.d/$unit.nft
 case "$action" in

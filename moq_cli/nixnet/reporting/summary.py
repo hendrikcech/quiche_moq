@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize playback, duplex probes and the raw per-connection logs.
+"""Summarize playback, gaming probes and the raw per-connection logs.
 
 Times are microseconds unless named otherwise. Percentiles use linear
 interpolation at (n - 1) * p.
@@ -9,7 +9,7 @@ exported jitter include only played events. Jitter is signed interval error
 relative to deadlines; absolute jitter percentiles describe its magnitude.
 Outliers strictly exceed the track's own play-latency median plus the median
 positive duration_us of joined rows. Missing joins are not network losses.
-Encoder bitrate uses source DTS, not joined player timings. Duplex probes are
+Encoder bitrate uses source DTS, not joined player timings. Gaming probes are
 on time if first received within 50 ms of successful submission on the shared
 monotonic clock. Reactions use only played markers that match a render record.
 """
@@ -356,7 +356,7 @@ def summarize(root):
             result["endpoint_clock_error_bound_us"] = (
                 sum(bounds) if all(type(bound) is int and bound >= 0 for bound in bounds) else None)
     if not call and (root / "client/probes.jsonl").exists():
-        result["duplex"] = summarize_probes(root, events, topology)
+        result["gaming"] = summarize_probes(root, events, topology)
     return result
 
 

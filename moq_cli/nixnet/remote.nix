@@ -125,7 +125,7 @@ let
         start_moq --listen "$port" --cache-depth ${toString workloads.cacheDepth} \
           ${lib.escapeShellArgs workloads.publisherBaseArgs} \
           "tos--video#file=pv.mp4" \
-          ${lib.escapeShellArgs workloads.publisherDuplexArgs} \
+          ${lib.escapeShellArgs workloads.publisherGamingArgs} \
           "game--input#file=input"
         wait_listener "$port"
         python3 ${./workloads/synthetic-input.py} render input "$RUN_DIR/render.jsonl" \
@@ -133,7 +133,7 @@ let
         renderer_pid=$!
         ffmpeg \
           ${lib.escapeShellArgs workloads.ffmpegCommonArgs} \
-          ${lib.escapeShellArgs (workloads.duplexEncoderArgs "video-raw")} \
+          ${lib.escapeShellArgs (workloads.gamingEncoderArgs "video-raw")} \
           ${
             lib.escapeShellArgs (
               workloads.ffmpegStatsArgs {
@@ -286,7 +286,7 @@ let
         moq --backend quiche --connect "$peer" --cache-depth ${toString workloads.cacheDepth} \
           ${lib.escapeShellArgs workloads.clientBaseArgs} \
           "tos--video#file=video" \
-          ${lib.escapeShellArgs workloads.clientDuplexArgs} \
+          ${lib.escapeShellArgs workloads.clientGamingArgs} \
           "game--input#file=input" \
           </dev/null >"$RUN_DIR/moq.log" 2>&1 &
         moq_pid=$!
@@ -297,12 +297,12 @@ let
         while [[ ! -f "$RUN_DIR/.probe-ready" ]]; do
           if ! kill -0 "$moq_pid" 2>/dev/null; then
             wait "$moq_pid" || true
-            echo "MoQ client stopped before the duplex measurement was ready" >&2
+            echo "MoQ client stopped before the gaming measurement was ready" >&2
             exit 1
           fi
           if ! kill -0 "$player_pid" 2>/dev/null; then
             wait "$player_pid" || true
-            echo "player stopped before the duplex measurement was ready" >&2
+            echo "player stopped before the gaming measurement was ready" >&2
             exit 1
           fi
           if ! stdin_is_open; then
@@ -319,7 +319,7 @@ let
         while (( !probe_done || !player_done )); do
           if ! kill -0 "$moq_pid" 2>/dev/null; then
             wait "$moq_pid" || true
-            echo "MoQ client stopped during the duplex measurement" >&2
+            echo "MoQ client stopped during the gaming measurement" >&2
             exit 1
           fi
           if (( !probe_done )) && ! kill -0 "$probe_pid" 2>/dev/null; then
@@ -339,7 +339,7 @@ let
             player_done=1
           fi
           if ! stdin_is_open; then
-            echo "controller closed the client input during the duplex measurement" >&2
+            echo "controller closed the client input during the gaming measurement" >&2
             exit 1
           fi
           sleep 0.05

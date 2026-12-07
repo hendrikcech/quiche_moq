@@ -43,7 +43,7 @@ def parse_run(root):
     if summary.get("workload") == "call":
         raise ValueError("use summary.py for the two call directions")
     track = summary["tracks"][TRACK]
-    duplex = "duplex" in summary
+    gaming = "gaming" in summary
     frames = pl.read_csv(root / "frames.csv", infer_schema_length=None)
     events = pl.read_ndjson(root / "client" / "player.jsonl", infer_schema_length=None)
     events = events.filter((pl.col("event") == "playout") & (pl.col("track") == TRACK))
@@ -69,7 +69,7 @@ def parse_run(root):
         "latency": [v / 1000 for v in latency],
         "jitter": [v / 1000 for v in jitter],
     }
-    if duplex:
+    if gaming:
         probes = pl.read_csv(root / "probes.csv", infer_schema_length=None)
         values["probe"] = [v / 1000 for v in probes["play_latency_us"].drop_nulls().to_list() if v >= 0]
     repeated = {}
@@ -90,7 +90,7 @@ def parse_run(root):
         warnings.append(f"{root}: missing connection {' → '.join(nodes)}")
     if not connections.get("connections"):
         warnings.append(f"{root}: no paired connections")
-    return topology, "duplex" if duplex else "simplex", mode, values, repeated, warnings
+    return topology, "gaming" if gaming else "simplex", mode, values, repeated, warnings
 
 
 def plot_line(ax, samples, label, runs, color, linestyle="-"):

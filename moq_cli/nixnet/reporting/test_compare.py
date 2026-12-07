@@ -25,7 +25,7 @@ class CompareTest(unittest.TestCase):
                                        quic=dict(repeated_stream_bytes=12)),
                               ])
             (root / "summary.json").write_text(json.dumps(dict(
-                tracks={"tos--video": track}, duplex={},
+                tracks={"tos--video": track}, gaming={},
                 moq_connections=dict(connections=[connection]))))
             rows = [
                 dict(track="tos--video", status="played", payload_byte_offset=1,
@@ -44,7 +44,7 @@ class CompareTest(unittest.TestCase):
             (root / "client/player.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
             (root / "probes.csv").write_text("play_latency_us\n9000\n\n")
             topology, workload, mode, values, repeated, warnings = parse_run(root)
-            self.assertEqual((topology, workload, mode), ("stl2_fra_sto", "duplex", "split"))
+            self.assertEqual((topology, workload, mode), ("stl2_fra_sto", "gaming", "split"))
             self.assertEqual(values["latency"], [3])
             self.assertEqual(values["jitter"], [2])
             self.assertEqual(values["probe"], [9])

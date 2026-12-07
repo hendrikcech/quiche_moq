@@ -31,7 +31,7 @@ let
     "tos--video#filter=next-group-start"
     "--out"
   ];
-  clientDuplexArgs = [
+  clientGamingArgs = [
     "--pub"
     "game"
     "--pub"
@@ -45,7 +45,7 @@ let
     "tos--video#passive"
     "--in"
   ];
-  publisherDuplexArgs = [
+  publisherGamingArgs = [
     "--sub"
     "game--input#filter=next-group-start"
     "--out"
@@ -55,9 +55,9 @@ in
   inherit
     cacheDepth
     clientBaseArgs
-    clientDuplexArgs
+    clientGamingArgs
     publisherBaseArgs
-    publisherDuplexArgs
+    publisherGamingArgs
     relayMoqArgs
     ;
 
@@ -165,7 +165,7 @@ in
     "-threads"
     "1"
   ];
-  duplexEncoderArgs = rawVideo: [
+  gamingEncoderArgs = rawVideo: [
     "-f"
     "rawvideo"
     "-pixel_format"

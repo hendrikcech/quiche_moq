@@ -4,7 +4,7 @@ Paths are relative to one directory under `results/`. `server` is the video
 producer, `client` is the subscriber and headless player, and `origin` is the
 producer's local MoQ relay. Intermediate nodes are named by the topology.
 They run MoQ relays in split mode and route IP without a MoQ trace in direct
-mode. The video track is `tos--video`; the synthetic duplex runs also carry
+mode. The video track is `tos--video`; the synthetic gaming runs also carry
 `game--input` in the reverse direction.
 
 Wall-clock timestamps are Unix microseconds unless noted. Media timestamps,
@@ -131,7 +131,7 @@ or `null` if either is unavailable. The call topology lists the required
 | `clock_sync` | Cloud-only copy of `topology.json` clock samples and error metadata. Unhealthy or over-budget clocks generate warnings, not timing filters. |
 | `tracks` | Object keyed by track name. Each value has the fields below. |
 | `moq_connections` | Per-connection and per-direction report from raw qlogs and application events, described below. |
-| `duplex` | End-to-end synthetic input and reaction metrics, present only for duplex workloads. |
+| `gaming` | End-to-end synthetic input and reaction metrics, present only for gaming workloads. |
 
 | Per-track field | Measurement |
 | --- | --- |
@@ -237,7 +237,7 @@ sampled at process start.
 | `buffer` | Snapshot of the decoded queue. `track`, `observed_us`, `stage`, `reason`, `ready_count`, `playhead_us`, `contiguous_ready_us`, `startup_target_us`, `playback_rate_pct`, `estimated_live_lag_us` (when applicable), and `underrun` are defined in [buffers.csv](#bufferscsv). |
 | `playout` | One record per frame removed from the decoded queue. `track`; `observed_us`: time of the present/drop decision. `payload_byte_offset`: demuxed packet position carried through decode. `decoded_ready_us`, `playout_due_us`, `media_pts_us`, and `duration_us` are defined in [frames.csv](#framescsv). `outcome`: `played`, `late_drop`, or `catchup_drop`. `played_us` is present only for `played` and equals the decision timestamp. With `--probe-marker`, valid decoded markers add `frame_id` and `probe_id`; valid played markers also carry `played_mono_us`. |
 
-## Synthetic duplex artifacts
+## Synthetic gaming artifacts
 
 - `client/probes.jsonl`: `probe_id`, its zero-based `group_id`, and
   `generated_mono_us`, sampled just before submitting the ID to the local FIFO.
@@ -268,7 +268,7 @@ elapsed times use app wall-clock timestamps. Missing evidence stays blank.
 | `first_played_frame_id`, `first_played_mono_us` | First headlessly played frame carrying the probe ID with a matching render record, and its player monotonic time. |
 | `play_latency_us` | Generation to first matched headless play, blank if timestamps are missing or out of order; not input-to-photon latency. |
 
-### `summary.json`: `duplex`
+### `summary.json`: `gaming`
 
 This object is present when `client/probes.jsonl` exists; the summary also
 requires the client and server app logs and `server/render.jsonl`.
