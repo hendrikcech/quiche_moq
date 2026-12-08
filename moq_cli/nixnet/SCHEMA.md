@@ -316,3 +316,18 @@ The raw files use sequential qlog records, not plain JSONL.
 
 Some NixNet versions can emit invalid JSON in `run.json` for sysctl values such
 as bare `00`. The measurement exporter and summary do not read this file.
+
+### Path sweep
+
+The [gaming path sweep](README.md#gaming-path-sweep) stores campaign metadata
+in `sweep.json` and one `trial.json` per attempt. The manifest lists the planned
+pairs, intended repetitions, and pinned builds. `cell_id` and `repetition`
+identify a pair; `mode` identifies one side. Each attempt has its own `build_id`
+and status so a retry does not erase the original outcome.
+
+`rtt_ms` is the total added round-trip delay, `d1_pct` is the share of that RTT
+on the subscriber-side link, and `p1_basis_points` and `p2_basis_points` express
+per-direction loss probabilities (`10` means 0.1%). An attempt's
+`artifacts/netem.json` is the qdisc readback at setup, keyed by node and
+interface in the endpoint records. It describes installed shaping settings;
+it does not estimate the packet loss observed during the measurement.

@@ -233,8 +233,8 @@
           };
           duration = 10;
           playerTimeout = duration + 45;
-          play = "timeout ${toString playerTimeout}s measure-player";
-          playerFiles = ''"''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString duration}'';
+          play = seconds: "timeout ${toString (seconds + 45)}s measure-player";
+          playerFiles = seconds: ''"''${args[@]}" /tmp/sv.mp4 "$PWD/player.jsonl" ${toString seconds}'';
           metricsEnv = ''
             export QLOGDIR="$PWD/qlog" MOQ_METRICS="$PWD/app.jsonl"
             mkdir -p "$QLOGDIR"
@@ -253,80 +253,79 @@
               } \
               ${muxOptions}
           '';
-          simplexWorkload = {
-            playVideo = "exec ${play} ${playerFiles}";
+          simplexWorkload = seconds: {
+            playVideo = "exec ${play seconds} ${playerFiles seconds}";
             encoder = encode "exec ffmpeg" workloads.simplexEncoderArgs;
           };
-          gamingWorkload = {
-            clientMoqArgs = workloads.clientGamingArgs ++ [ "game--input#file=/tmp/input" ];
-            serverMoqArgs = workloads.publisherGamingArgs ++ [ "game--input#file=/tmp/input" ];
-            playVideo = ''
-              trap 'kill "''${player_pid:-}" "''${probe_pid:-}" 2>/dev/null || true; touch .player-done' EXIT
-              # Keep the publisher's input open while the final probes drain.
-              exec 3<>/tmp/input
-              ${play} --profile live --probe-marker ${playerFiles} &
-              player_pid=$!
-              until [[ -f .probe-ready ]]; do
-                if ! kill -0 "$player_pid" 2>/dev/null; then
-                  echo "player stopped before the gaming measurement was ready" >&2
-                  exit 1
-                fi
-                sleep 0.02
-              done
-              python3 ${./workloads/synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (duration - 2)} &
-              probe_pid=$!
-              wait "$probe_pid"
-              wait "$player_pid"
-            '';
-            encoder = encode "ffmpeg" (workloads.gamingEncoderArgs "/tmp/video-raw") + ''
-              touch .encoder-done
-            '';
-            serverScripts.renderer.exec = ''
-              exec python3 ${./workloads/synthetic-input.py} render /tmp/input render.jsonl \
-                --stop-file .render-stop > /tmp/video-raw
-            '';
-            postSetup = ''
-              jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/input
-              jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/input /tmp/video-raw
-              client_clock=$(jail enter client ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
-              server_clock=$(jail enter server ${pkgs.coreutils}/bin/readlink /proc/self/ns/time)
-              if [[ -z "$client_clock" || "$client_clock" != "$server_clock" ]]; then
-                echo "client and server do not share a monotonic clock" >&2
-                exit 1
-              fi
-            '';
-            scripts = {
-              drain-encoder = {
-                await = true;
-                exec = ''
-                  timeout ${toString (playerTimeout + 5)}s ${pkgs.bash}/bin/bash -c '
-                    until [[ -f client/.player-done ]]; do sleep 0.02; done
-                  ' || {
-                    echo "gaming client did not signal the end of playback" >&2
+          gamingWorkload =
+            seconds:
+            let
+              playerTimeout = seconds + 45;
+            in
+            {
+              clientMoqArgs = workloads.clientGamingArgs ++ [ "game--input#file=/tmp/input" ];
+              serverMoqArgs = workloads.publisherGamingArgs ++ [ "game--input#file=/tmp/input" ];
+              playVideo = ''
+                trap 'kill "''${player_pid:-}" "''${probe_pid:-}" 2>/dev/null || true; touch .player-done' EXIT
+                # Keep the publisher's input open while the final probes drain.
+                exec 3<>/tmp/input
+                ${play seconds} --profile live --probe-marker ${playerFiles seconds} &
+                player_pid=$!
+                until [[ -f .probe-ready ]]; do
+                  if ! kill -0 "$player_pid" 2>/dev/null; then
+                    echo "player stopped before the gaming measurement was ready" >&2
                     exit 1
-                  }
-                  # Drain the encoder while MoQ is still reading the MP4 FIFO.
-                  touch server/.render-stop
-                  timeout 15s ${pkgs.bash}/bin/bash -c '
-                    until [[ -f server/.encoder-done ]]; do sleep 0.1; done
-                  ' || {
-                    echo "gaming video encoder did not drain successfully" >&2
-                    exit 1
-                  }
-                  rm client/.player-done server/.render-stop server/.encoder-done
-                '';
-              };
-              probe-ready.exec = ''
-                until grep -Fq '"event":"measurement"' client/player.jsonl 2>/dev/null &&
-                      awk '/"event":"subscription"/ && /"state":"accepted"/ && /"track":"game--input"/ {
-                        found=1; exit
-                      } END { exit !found }' server/app.jsonl 2>/dev/null; do
+                  fi
                   sleep 0.02
                 done
-                touch client/.probe-ready
+                python3 ${./workloads/synthetic-input.py} probe /tmp/input probes.jsonl --duration ${toString (seconds - 2)} &
+                probe_pid=$!
+                wait "$probe_pid"
+                wait "$player_pid"
               '';
+              encoder = encode "ffmpeg" (workloads.gamingEncoderArgs "/tmp/video-raw") + ''
+                touch .encoder-done
+              '';
+              serverScripts.renderer.exec = ''
+                exec python3 ${./workloads/synthetic-input.py} render /tmp/input render.jsonl \
+                  --stop-file .render-stop > /tmp/video-raw
+              '';
+              postSetup = ''
+                jail enter client ${pkgs.coreutils}/bin/mkfifo /tmp/input
+                jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/input /tmp/video-raw
+              '';
+              scripts = {
+                drain-encoder = {
+                  await = true;
+                  exec = ''
+                    timeout ${toString (playerTimeout + 5)}s ${pkgs.bash}/bin/bash -c '
+                      until [[ -f client/.player-done ]]; do sleep 0.02; done
+                    ' || {
+                      echo "gaming client did not signal the end of playback" >&2
+                      exit 1
+                    }
+                    # Drain the encoder while MoQ is still reading the MP4 FIFO.
+                    touch server/.render-stop
+                    timeout 15s ${pkgs.bash}/bin/bash -c '
+                      until [[ -f server/.encoder-done ]]; do sleep 0.1; done
+                    ' || {
+                      echo "gaming video encoder did not drain successfully" >&2
+                      exit 1
+                    }
+                    rm client/.player-done server/.render-stop server/.encoder-done
+                  '';
+                };
+                probe-ready.exec = ''
+                  until grep -Fq '"event":"measurement"' client/player.jsonl 2>/dev/null &&
+                        awk '/"event":"subscription"/ && /"state":"accepted"/ && /"track":"game--input"/ {
+                          found=1; exit
+                        } END { exit !found }' server/app.jsonl 2>/dev/null; do
+                    sleep 0.02
+                  done
+                  touch client/.probe-ready
+                '';
+              };
             };
-          };
           reportScripts = pkgs.runCommand "moq-measure-reporting" { } ''
             mkdir -p "$out"
             cp ${./reporting/connections.py} "$out/connections.py"
@@ -343,35 +342,91 @@
             ${pkgs.python3}/bin/python3 ${reportScripts}/export.py .
             ${pkgs.python3}/bin/python3 ${reportScripts}/summary.py .
           '';
-          measurement =
-            name: network: split: duplex:
+          netemSnapshot =
+            network:
             let
-              workload = if duplex then gamingWorkload else simplexWorkload;
+              endpoints = lib.concatMap (link: [
+                {
+                  node = link.from;
+                  inherit (link) iface;
+                }
+                {
+                  node = link.to;
+                  inherit (link) iface;
+                }
+              ]) network.segments;
+              capture =
+                endpoint:
+                let
+                  node = lib.escapeShellArg endpoint.node;
+                  iface = lib.escapeShellArg endpoint.iface;
+                in
+                ''
+                  qdisc=$(tc -n ${node} -j qdisc show dev ${iface})
+                  printf '%s{"node":%s,"interface":%s,"qdisc":%s}' \
+                    "$separator" ${lib.escapeShellArg (builtins.toJSON endpoint.node)} \
+                    ${lib.escapeShellArg (builtins.toJSON endpoint.iface)} "$qdisc"
+                  separator=,
+                '';
+            in
+            ''
+              {
+                printf '{"endpoints":['
+                separator=
+                ${lib.concatMapStrings capture endpoints}
+                printf ']}\n'
+              } > netem.json
+            '';
+          measurementFor =
+            seconds: recordNetem: sweepMetadata: name: network: split: duplex:
+            let
+              workload = (if duplex then gamingWorkload else simplexWorkload) seconds;
               clientPeer = if split then network.clientNeighbor else network.serverAddress;
               relay = upstream: metricsEnv + relayCommand "exec moq --backend quiche" upstream duplex;
               topology = pkgs.writeText "topology.json" (
-                builtins.toJSON {
-                  shared_clock = true;
-                  connections =
-                    if split then
-                      network.physicalConnections
-                    else
-                      [
-                        {
-                          nodes = [
-                            "server"
-                            "client"
-                          ];
-                          physical_links = lib.concatMap (c: c.physical_links) network.physicalConnections;
-                        }
-                      ];
-                }
+                builtins.toJSON (
+                  {
+                    shared_clock = true;
+                    connections =
+                      if split then
+                        network.physicalConnections
+                      else
+                        [
+                          {
+                            nodes = [
+                              "server"
+                              "client"
+                            ];
+                            physical_links = lib.concatMap (c: c.physical_links) network.physicalConnections;
+                          }
+                        ];
+                  }
+                  // lib.optionalAttrs recordNetem {
+                    workload = "gaming";
+                    mode = if split then "split" else "direct";
+                    nodes = builtins.attrNames network.nodes;
+                    links = map (
+                      link:
+                      {
+                        from = link.from;
+                        to = link.to;
+                        interface = link.iface;
+                        addresses = {
+                          ${link.from} = link.left;
+                          ${link.to} = link.right;
+                        };
+                      }
+                      // lib.optionalAttrs (link.netem != null) { netem = link.netem; }
+                    ) network.segments;
+                  }
+                  // sweepMetadata
+                )
               );
             in
             {
               inherit name;
               inherit (network) veths;
-              workDir = "./results/${name}-{run}";
+              workDir = if recordNetem then "./artifacts" else "./results/${name}-{run}";
               workDirEnsureEmpty = true;
               nodePackages = [
                 moqPackages.moq-cli
@@ -399,7 +454,8 @@
                 jail enter server ${pkgs.coreutils}/bin/mkfifo /tmp/pv.mp4 /tmp/video-enc /tmp/video-mux
               ''
               + (workload.postSetup or "")
-              + network.warmup;
+              + network.warmup
+              + lib.optionalString recordNetem (netemSnapshot network);
               scripts = workload.scripts or { };
               nodes = lib.recursiveUpdate network.nodes (
                 {
@@ -445,6 +501,7 @@
                 )
               );
             };
+          measurement = measurementFor duration false { };
           callMeasurement =
             name: network: split:
             let
@@ -540,8 +597,8 @@
               lib.concatMap
                 (
                   mode:
-                  (
-                    map (
+                  (map
+                    (
                       duplex:
                       let
                         workload = if duplex then "gaming" else "simplex";
@@ -571,6 +628,72 @@
                 ]
             )
           ) (import ./experiments/topologies.nix);
+          sweepGrid = builtins.fromJSON (builtins.readFile ./sweep-grid.json);
+          sweepNetem =
+            delayUs: basisPoints:
+            {
+              extraArgs = [
+                "delay"
+                "${toString delayUs}us"
+              ];
+            }
+            // lib.optionalAttrs (basisPoints > 0) {
+              loss.random.percent = basisPoints / 100.0;
+            };
+          sweepNetwork =
+            {
+              rttMs,
+              d1Pct,
+              p1BasisPoints,
+              p2BasisPoints,
+            }:
+            mkNetwork [
+              {
+                to = "relay";
+                netem = sweepNetem (rttMs * d1Pct * 5) p1BasisPoints;
+              }
+              {
+                to = "server";
+                netem = sweepNetem (rttMs * (100 - d1Pct) * 5) p2BasisPoints;
+              }
+            ];
+          pathSweep = import ./experiments/path-sweep.nix {
+            inherit lib sweepGrid;
+            mkSweepPackage =
+              {
+                name,
+                mode,
+                rttMs,
+                d1Pct,
+                p1BasisPoints,
+                p2BasisPoints,
+                duration,
+              }:
+              let
+                network = sweepNetwork {
+                  inherit
+                    rttMs
+                    d1Pct
+                    p1BasisPoints
+                    p2BasisPoints
+                    ;
+                };
+                # NixNet uses the experiment name in helper script paths.
+                experiment = measurementFor duration true {
+                  sweep = {
+                    rtt_ms = rttMs;
+                    d1_pct = d1Pct;
+                    p1_basis_points = p1BasisPoints;
+                    p2_basis_points = p2BasisPoints;
+                    duration_s = duration;
+                  };
+                } "moq-path-sweep" network (mode == "split") true;
+                launcher = nixnet.mkExperiment experiment;
+              in
+              pkgs.writeShellScriptBin name ''
+                exec ${lib.getExe launcher}
+              '';
+          };
         in
         {
           devShells.default = pkgs.mkShell {
@@ -578,7 +701,11 @@
               inputs'.nix-run-remote.packages.default
               pkgs.openssh
               pkgs.opentofu
-              (pkgs.python3.withPackages (ps: [ ps.matplotlib ps.polars ]))
+              (pkgs.python3.withPackages (ps: [
+                ps.matplotlib
+                ps.polars
+                ps.tqdm
+              ]))
               pkgs.zstd
             ];
           };
@@ -592,6 +719,7 @@
           }
           // remote
           // measurements
+          // pathSweep
           // multipath;
           checks.measurement-chain =
             let
@@ -663,6 +791,64 @@
             assert lib.hasInfix "--listen 443" direct.nodes.server.scripts.main.exec;
             assert !lib.hasInfix "--connect" direct.nodes.server.scripts.main.exec;
             pkgs.runCommand "measurement-chain" { } "touch $out";
+
+          checks.path-sweep =
+            let
+              network = sweepNetwork {
+                rttMs = 25;
+                d1Pct = 50;
+                p1BasisPoints = 10;
+                p2BasisPoints = 0;
+              };
+              zeroDelay = sweepNetwork {
+                rttMs = 25;
+                d1Pct = 0;
+                p1BasisPoints = 0;
+                p2BasisPoints = 0;
+              };
+              metadata.sweep = {
+                rtt_ms = 25;
+                d1_pct = 50;
+                p1_basis_points = 10;
+                p2_basis_points = 0;
+                duration_s = 20;
+              };
+              direct = measurementFor 20 true metadata "sweep-check-direct" network false true;
+              split = measurementFor 20 true metadata "sweep-check-split" network true true;
+              directMain = direct.nodes.client.scripts.main.exec;
+            in
+            assert lib.hasAttr "sweep-rtt-025ms_d1-010pct_p1-0p1pct-direct" pathSweep;
+            assert lib.hasAttr "sweep-rtt-025ms_d1-010pct_p1-0p1pct-split" pathSweep;
+            assert (sweepNetem 0 100).loss.random.percent == 1.0;
+            assert !((sweepNetem 0 0) ? loss);
+            assert network.veths.veth1.netem.loss.random.percent == 0.1;
+            assert
+              network.nodes.client.networking.interfaces.veth1.netem.extraArgs == [
+                "delay"
+                "6250us"
+              ];
+            assert
+              network.nodes.relay.networking.interfaces.veth1.netem.extraArgs == [
+                "delay"
+                "6250us"
+              ];
+            assert
+              network.nodes.relay.networking.interfaces.veth2.netem.extraArgs == [
+                "delay"
+                "6250us"
+              ];
+            assert !(network.veths.veth2.netem ? loss);
+            assert
+              zeroDelay.nodes.client.networking.interfaces.veth1.netem.extraArgs == [
+                "delay"
+                "0us"
+              ];
+            assert direct.workDir == "./artifacts" && direct.workDirEnsureEmpty;
+            assert lib.hasInfix "timeout 65s" directMain && lib.hasInfix "--duration 18" directMain;
+            assert lib.hasInfix "tc -n" direct.postSetup && lib.hasInfix "netem.json" direct.postSetup;
+            assert !(direct.nodes.relay ? scripts) && split.nodes.relay ? scripts;
+            assert lib.hasInfix "https://10.0.2.2" split.nodes.relay.scripts.main.exec;
+            pkgs.runCommand "path-sweep" { } "touch $out";
 
           checks.call-chain =
             let

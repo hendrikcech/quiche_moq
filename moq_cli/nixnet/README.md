@@ -221,14 +221,89 @@ bitrate, frame sizes, and missed renderer ticks before comparing runs. The
 traffic is repeatable synthetic load, not a representative game-video trace.
 
 The primary measurement is successful client MoQ datagram submission to
-server MoQ receipt, **before** cache insertion or FIFO output. The benchmark
-verifies that both processes share a monotonic clock and reports how many
-probes arrived within 50 ms of submission. The separate
+server MoQ receipt, **before** cache insertion or FIFO output. Both processes
+inherit the experiment's monotonic clock. The report counts probes that arrive
+within 50 ms of submission. The separate
 probe-to-playout metric uses the first headlessly played frame bearing that
 exact probe ID (`live` is the default profile). A received probe can be
 superseded before rendering, or its marked frames may never be played;
 neither is an uplink loss. A probe absent at run end is not proof of a
 specific packet loss.
+
+### Gaming path sweep
+
+From the repository root on Linux:
+
+```sh
+python3 moq_cli/nixnet/sweep.py run
+python3 moq_cli/nixnet/sweep.py resume <sweep-dir> --repeats 5
+nix develop ./moq_cli/nixnet --command python3 moq_cli/nixnet/reporting/heatmap.py <sweep-dir>
+```
+
+The sweep uses Quiche and the synthetic gaming workload, with 20 seconds of
+`live` playback per run. It tests total added RTTs of 25, 50, 75, and 100 ms,
+placing 0%, 10%, …, 100% of the RTT on the subscriber-to-relay link. Each link
+gets half its assigned RTT as delay in each direction. The subscriber-side link
+configures netem random loss of 0%, 0.1%, or 1% separately in each direction;
+the publisher-side link has no added loss. Direct and split use both links.
+Netem makes a loss decision per queued buffer, so with UDP segmentation
+offload one drop can affect multiple datagrams.
+
+The default is three direct/split pairs per cell (792 runs, or 4 h 24 min of
+serial playback before setup and reporting). The runner shuffles the pairs
+with a recorded seed and alternates the order of the modes across repetitions.
+`--jobs 2` runs up to two pairs concurrently in separate NixNet jails; the two
+modes of a pair remain sequential. The default is `--jobs 1`.
+Concurrent runs share host CPU and may affect playback latency. To try a small
+subset first, use `run --rtt-ms 25 --d1-pct 10 --p1-bps 10 --repeats 2 --jobs 2`
+(`10` basis points is 0.1%).
+
+The runner creates `results/moq-path-sweep-<UTC timestamp>/` under this
+directory and prints its path. For example:
+
+```text
+moq-path-sweep-20261208T143000.123456Z/
+  sweep.json
+  rtt-025ms_d1-010pct_p1-0p1pct/rep-01/direct/attempt-01/
+    trial.json
+    launch.log
+    artifacts/
+      netem.json
+      run.json
+      topology.json
+      summary.json
+      frames.csv
+      ...
+```
+
+`sweep.json` records the grid, schedule, workload, and build provenance;
+`trial.json` records the exact impairments, mode, repetition, build, and
+outcome. `netem.json` captures the qdiscs installed on both ends of each link.
+The usual raw application, encoder, player, and compressed qlog artifacts
+remain available for offline analysis.
+
+`resume` skips completed trials. It gives failed or interrupted trials new
+attempt directories and retains their logs. If a previous launcher is still
+running, its lock prevents resume from starting a duplicate. Increasing
+`--repeats` appends pairs to each cell. The sweep keeps its Nix source and
+launchers rooted so normal resume uses the original MoQ build even if the
+checkout moves. To deliberately use
+another build for pending trials, pass `--flake <ref> --allow-version-mismatch`
+to `resume`. For example, `<ref>` can be
+`git+file:///path/to/quiche_moq?dir=moq_cli/nixnet&rev=<commit>`.
+Each attempt retains its actual build ID.
+
+The offline report writes `heatmaps.pdf`, `runs.csv`, and `cells.csv` in the
+sweep directory. The PDF has one panel per loss level on each of four pages:
+median split p99 encoder-to-playout latency, median relative improvement,
+median absolute improvement, and sample standard deviation of the paired
+absolute improvements. Each trial contributes one p99; both improvement
+pages compare direct and split within each repetition before taking the
+median. Positive improvement means split was faster. Cells show contributing
+counts when data are missing, and variation needs at least two usable pairs.
+The CSVs retain sample counts, join coverage, and the per-mode p99 variation.
+Use `--allow-version-mismatch` on the report only when you intend to combine
+builds; the report labels mixed-build results.
 
 ## Video call measurement
 
